@@ -4,10 +4,11 @@ title: "Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead
 authors:
   - family-names: "Esposito"
     given-names: "Alessandro"
-version: "1.0"
+version: "1.0.1"
 date-released: "2026-12-29"
 license: MIT
 repository-code: "https://github.com/aleesposito85/free-bytes"
+doi: "10.5281/zenodo.25737812"
 preferred-citation:
   type: article
   title: "Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead Neurons in Quantized LLM Checkpoints"

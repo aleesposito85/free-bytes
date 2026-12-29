@@ -2,7 +2,7 @@
 
 Code, data and paper for *Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead Neurons in Quantized LLM Checkpoints*.
 
-**Code:** https://github.com/aleesposito85/free-bytes · **Paper:** arXiv (link added after announcement) · **Archive:** Zenodo DOI (minted from release `v1.0`)
+**Code:** https://github.com/aleesposito85/free-bytes · **Paper:** arXiv (link added after announcement) · **Archive:** [DOI 10.5281/zenodo.25737812](https://doi.org/10.5281/zenodo.25737812) (Zenodo, always latest release)
 
 ## Results
 
