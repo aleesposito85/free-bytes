@@ -4,7 +4,7 @@ title: "Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead
 authors:
   - family-names: "Esposito"
     given-names: "Alessandro"
-version: "1.0.2"
+version: "1.1"
 date-released: "2026-12-29"
 license: MIT
 repository-code: "https://github.com/aleesposito85/free-bytes"
@@ -16,3 +16,4 @@ preferred-citation:
     - family-names: "Esposito"
       given-names: "Alessandro"
   year: 2026
+  url: ""

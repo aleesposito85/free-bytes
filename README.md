@@ -6,9 +6,9 @@ Code, data and paper for *Free Bytes: Lossless, Zero-Overhead Compression of Blo
 
 ## Results
 
-- **Block scales:** the UE8M0 block scales of MXFP4-style checkpoints carry about one bit of information per block relative to their row. Fixed-width, random-access layouts (v2, v3) remove **4.1–5.0% of expert bytes losslessly** in NemoChonk-Nano/Flash, gpt-oss-120b and DeepSeek-V4-Flash.
-- **Dead neurons:** relu² MoE models contain neurons whose down-projection column is all ±0: 2.2% in NemoChonk-Nano and 16.7% in NemoChonk-Flash-422B (up to 76% of an early layer). Dropping their up-projection rows is exact.
-- **Speed:** on an NVIDIA V100, a decode-once shared-memory prologue keeps the kernels at the uncompressed register budget. Decode is neutral and mid-prompt prefill is about 8% faster on a production configuration, with outputs bit-identical to raw MXFP4.
+- **Block scales:** the UE8M0 block scales of MXFP4-style checkpoints carry one to two bits of information per block relative to their row (0.99–1.77 bits). Fixed-width, random-access layouts (v2, v3) remove **4.2–5.0% of expert bytes losslessly** in NemoChonk-Nano/Flash, gpt-oss-120b and DeepSeek-V4-Flash.
+- **Dead neurons:** relu² MoE models contain neurons whose down-projection column is all ±0: 2.2% in NemoChonk-Nano and an estimated 16.7% in NemoChonk-Flash-422B (16 experts sampled per layer; up to 76% of an early layer). Dropping their up-projection rows is exact.
+- **Speed:** on an NVIDIA V100, a decode-once shared-memory prologue keeps the kernels at the uncompressed register budget. End to end, decode is unchanged within run-to-run noise and mid-prompt prefill is 7–8% faster on a production configuration, with outputs bit-identical to raw MXFP4. In isolation the decode kernels still cost 9–27% (w1) and up to 11% (w2); see the paper, Section 5.3.
 
 ## Contents
 

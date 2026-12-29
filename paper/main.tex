@@ -1,113 +1,131 @@
-\documentclass[10pt,twocolumn]{article}
-\usepackage[margin=0.8in]{geometry}
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
 \usepackage[T1]{fontenc}
-\usepackage{lmodern,booktabs,tabularx,enumitem,hyperref,graphicx}
+\usepackage{lmodern,booktabs,tabularx,enumitem,graphicx,caption}
+\usepackage[section]{placeins}
+\usepackage{hyperref}
+\usepackage{xurl}
+\captionsetup[table]{position=top}
 \setlist{nosep}
 \begin{document}
-\title{Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead Neurons in Quantized LLM Checkpoints}\author{Alessandro Esposito\\Independent researcher\\\texttt{ale.esposito85@gmail.com}}\date{}\maketitle
+
+\title{Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead Neurons in Quantized LLM Checkpoints}\author{Alessandro Esposito\\ Independent researcher\\ \texttt{ale.esposito85@gmail.com}}\date{}\maketitle
 
 \begin{abstract}
-Low-bit block-quantized formats such as MXFP4 have become the default distribution format for large mixture-of-experts (MoE) language models. Each block of 32 4-bit weights carries an 8-bit power-of-two scale, so scales are 5.9\% of the expert bytes. We show that these scales are highly regular along a weight row: in four independent model families, 35--95\% of rows use only two distinct exponent values. Unlike prior lossless schemes, which entropy-code weights or scales with variable-length codes and pay a decode cost, we propose two fixed-width, random-access scale layouts (v2: per-row base plus 2-bit codes; v3: adds 1-bit rows and side tables) that reach 85--100\% of the measured entropy limit and shrink expert weights by 4.1--5.0\% with bit-identical outputs. We further show that relu$^2$-activated MoE models contain dead neurons --- all-zero columns of the down projection --- concentrated in early MoE layers: 2.2\% of neurons in NemoChonk-Nano and 16.7\% in NemoChonk-Flash-422B, where the first 12 MoE layers average 48\%. Dropping them exactly raises the lossless saving on NemoChonk-Flash to 12.3\% (projected from full scans), and to about 20\% if the down projection's dead columns are also removed; we built that column compaction and show it is exact but, with aligned-word kernels, slower than the bytes it saves. On an NVIDIA V100, a decode-once shared-memory prologue makes the compressed formats free at inference: decode throughput matches the uncompressed baseline within noise and prefill is up to 8\% faster, while a naive per-load decoder costs 12--17\%. A scan of GGUF formats shows the same effect for QAT-derived Q4\_K ($\approx$4.8\%) but little gain for aggressive 2-bit codebook quantizers (1--2\%).
+Low-bit block-quantized formats such as MXFP4 have become the default distribution format for large mixture-of-experts (MoE) language models. Each block of 32 4-bit weights carries an 8-bit power-of-two scale, so scales are 5.9\% of the expert bytes. We show that these scales are highly regular along a weight row: in four models from three families, 35--95\% of rows use only two distinct exponent values. Unlike prior lossless schemes, which entropy-code weights or scales with variable-length codes and pay a decode cost, we propose two fixed-width, random-access scale layouts (v2: per-row base plus 2-bit codes; v3: adds 1-bit rows and side tables) that reach 86--99\% of the measured entropy limit and shrink expert weights by 4.2--5.0\% with bit-identical outputs. We further show that relu$^2$-activated MoE models contain dead neurons --- all-zero columns of the down projection --- concentrated in early MoE layers: 2.2\% of neurons in NemoChonk-Nano and an estimated 16.7\% in NemoChonk-Flash-422B (16 experts sampled per layer), where the first 12 MoE layers average 48\%. Dropping them exactly would raise the lossless saving on NemoChonk-Flash to a projected 12.3\%, and to about 20\% if the down projection's dead columns are also removed; we built that column compaction and show it is exact but, with aligned-word kernels, slower than the bytes it saves. On an NVIDIA V100, a decode-once shared-memory prologue makes the compressed formats free end to end: decode throughput matches the uncompressed baseline within run-to-run noise and prefill is up to 8\% faster, while a naive per-load decoder costs 12--17\% of decode throughput. A scan of GGUF formats shows the same effect for QAT-derived Q4\_K ($\approx$4.8\%) but little gain for aggressive 2-bit codebook quantizers (1--2\%).
 \end{abstract}
 
 \section{Introduction}
 
-\begin{itemize}
-\item Deployment of MoE models is memory-bound: on consumer and older datacenter GPUs, expert weights do not fit in VRAM and are streamed over PCIe or computed on the CPU.
-\item Lossy quantization is mature; lossless compression of \emph{already-quantized} checkpoints is under-explored. Every byte saved losslessly is free: more resident experts, less PCIe traffic, no quality risk.
-\item Prior lossless work targets BF16/FP32 weights by entropy-coding exponents (ZipNN, DFloat11)~\cite{hershcovitch2024zipnn,zhang2025dfloat11}, or Huffman-codes FP8 scales of FP4 checkpoints without reported decode speed (Heilper and Singer)~\cite{heilper2025lossless}; all use variable-length codes with a decode stage, and DFloat11 reports about 2x slower batch-1 inference.
-\item \textbf{Contributions:}
-\end{itemize}
+Mixture-of-experts (MoE) models keep most of their parameters in expert weights, and on consumer and older datacenter GPUs those weights do not fit in VRAM. Inference engines therefore keep a pool of resident experts on the GPU, copy missing experts over PCIe on demand, or compute some of them on the CPU~\cite{strata}. In this regime every byte of expert weights has a cost: fewer bytes mean more resident experts, fewer PCIe copies and less memory traffic per token.
+
+Lossy quantization of such models is mature, and large MoE checkpoints are now released in low-bit block formats such as MXFP4~\cite{ocp2023mx,rouhani2023microscaling}. Lossless compression of these \emph{already-quantized} checkpoints is much less explored. It is attractive because it carries no quality risk: outputs are bit-identical, so nothing needs to be re-evaluated. Every byte saved losslessly is free. Prior lossless work targets BF16/FP32 weights by entropy-coding exponents (ZipNN, DFloat11)~\cite{hershcovitch2024zipnn,zhang2025dfloat11}, or Huffman-codes the FP8 scales of FP4 checkpoints without reporting decode speed (Heilper and Singer)~\cite{heilper2025lossless}. All of these use variable-length codes with a separate decode stage, and DFloat11 reports batch-1 inference about 2$\times$ slower than BF16.
+
+We look for redundancy that can be removed without giving up random access or kernel speed, and find two sources. The per-block scales of MX formats are almost constant along a weight row, and relu$^2$-activated MoE experts contain dead neurons whose down-projection columns are exactly zero. Both can be removed with fixed-width layouts, and with the right kernel design the compressed formats cost nothing end to end.
+
+Our contributions are:
+
 \begin{enumerate}
-\item Empirical finding: block scales of MX-quantized checkpoints carry about 1.0--1.4 bits of information per scale relative to their row minimum, instead of 8.
-\item Two fixed-width, random-access layouts (v2, v3) that capture most of that redundancy (4.2--5.0\% of expert bytes).
-\item Exact dead-neuron dropping for relu$^2$ MoE experts, and the finding that NemoChonk models carry many dead neurons in early MoE layers (up to 76\% of a layer).
-\item A GPU decode design with zero measured overhead, and a negative result: per-load decoding in a shared multi-format kernel inflates registers (64 $\rightarrow$ 100--128) and costs 12--17\% decode throughput.
-\item A cross-model, cross-format scan delimiting where the technique helps.
+\item Empirical finding: block scales of MX-quantized checkpoints carry about 1.0--1.8 bits of information per scale relative to their row minimum, instead of 8 (Section~\ref{sec:spread}).
+\item Two fixed-width, random-access layouts (v2, v3) that capture most of that redundancy (4.2--5.0\% of expert bytes) (Section~\ref{sec:formats}).
+\item Exact dead-neuron dropping for relu$^2$ MoE experts, and the finding that NemoChonk models carry many dead neurons in early MoE layers (up to 76\% of a layer) (Section~\ref{sec:dead}).
+\item A GPU decode design with no measurable end-to-end overhead (decode within noise, prefill faster), and a negative result: per-load decoding in a shared multi-format kernel inflates registers (64 $\rightarrow$ 100--128) and costs 12--17\% decode throughput (Section~\ref{sec:gpu}).
+\item A cross-model, cross-format scan delimiting where the technique helps (Sections~\ref{sec:redundancy} and \ref{sec:gguf}).
 \end{enumerate}
 
 \section{Background}
 
-\begin{itemize}
-\item \textbf{MXFP4 (OCP Microscaling):} 32 E2M1 values + one UE8M0 scale per block~\cite{ocp2023mx,rouhani2023microscaling}.
-\item \textbf{GGUF K-quants and IQ quants:} Q4\_K (FP16 d/dmin + 6-bit sub-scales/mins per 256), IQ2/IQ3 (FP16 d + 4-bit sub-scales, lattice codebooks).~\cite{llamacpp}
-\item \textbf{MoE inference with partial residency:} expert pools, PCIe misses, CPU experts (Strata engine)~\cite{strata}.
-\end{itemize}
+\textbf{MX formats.} The OCP Microscaling (MX) formats~\cite{ocp2023mx,rouhani2023microscaling} split each weight row into blocks of 32 elements that share one scale. MXFP4 stores each element as a 4-bit E2M1 value and each block's scale as an 8-bit power of two (UE8M0: an exponent with no mantissa). A block takes 16 bytes of values and 1 byte of scale, so scales are 1/17 = 5.9\% of the bytes. DeepSeek-V4-Flash uses the same structure: packed FP4 values with E8M0 block scales.
 
-\section{Where the redundancy is}
+\textbf{GGUF quantization.} The K-quants and IQ quants of llama.cpp's GGUF format~\cite{llamacpp} use super-blocks of 256 weights. Q4\_K stores an FP16 scale and minimum (d, dmin) plus 6-bit sub-scales and sub-minimums per 32 weights; IQ2 and IQ3 store an FP16 scale and 4-bit sub-scales, and encode the values with lattice codebooks.
 
-\subsection{Scale statistics}
+\textbf{MoE inference with partial residency.} Our experiments use the Strata engine~\cite{strata}, which serves MoE models from a pool of expert slots in VRAM, copies missing experts over PCIe and can compute some experts on the CPU. Strata stores a model as one \emph{pack} file in which every expert matrix has its own codec. We call our Strata builds without and with the formats of this paper opt61 and opt62.
 
-For each matrix row we measure the spread of exponents (max $-$ min) and the entropy H(e $-$ rowmin).
+\textbf{Models and packs.} NemoChonk-Nano-95B-A7B~\cite{nemochonknano} has 28 MoE layers of 512 experts; each expert has an up projection w1 (4,096 $\times$ 768) and a down projection w2 (768 $\times$ 4,096) with relu$^2$ activation, released in MXFP4. Strata's official pack for it (``Ultra'') keeps the release's MXFP4 bytes for most experts, but 3,118 experts have one or both matrices re-quantized to 2--3 bits; 11,218 experts are fully MXFP4 and 12,952 have at least one MXFP4 matrix. The CHiPS pack~\cite{chipsabliterated} is a community \emph{abliterated} variant: a refusal direction is projected out of 62 trunk tensors, and the experts are identical to the official pack. We built the \emph{UltraMax} pack by putting the release's original MXFP4 bytes back in place of the 4,502 re-quantized matrices, so all 14,336 experts are byte-identical to the release. NemoChonk-Flash-422B-A24B~\cite{nemochonkflash} has 36 MoE layers of 512 experts with w1 (7,168 $\times$ 1,536) and w2 (1,536 $\times$ 7,168).
 
-\begin{table*}[t]\centering\small\begin{tabularx}{\textwidth}{Xlllll}\toprule
-Model & Format & Rows with spread $\leq$ 1 & $\leq$ 3 & Wide (> 3) & H(e $-$ rowmin)\\\midrule
-NemoChonk-Nano-95B-A7B (w1 / w2) & MXFP4 & 89.2\% / 60.6\% & 100\% / 99.92\% & 0\% / 0.08\% & $\approx$1 bit\\
-NemoChonk-Flash-422B-A24B (w1 / w2) & MXFP4 & 80.7\% / 38.6\% & 100\% / 94.2\% & 0\% / 5.8\% & 1.10 / 1.77 bits\\
-gpt-oss-120b (gate\_up / down) & MXFP4 & 40.7\% / 35.0\% & 99.5\% / 99.7\% & 0.49\% / 0.29\% & 1.12 / 1.17 bits\\
-DeepSeek-V4-Flash (w1 / w2 / w3) & E8M0 blocks & 90.9\% / 94.5\% / 90.4\% & $\approx$100\% & <0.01\% & 1.03 / 1.00 / 0.99 bits\\
-\bottomrule\end{tabularx}\end{table*}
+\section{Where the redundancy is}\label{sec:redundancy}
 
-All rows of every expert matrix: NemoChonk-Nano (UltraMax pack, 14,336 experts), NemoChonk-Flash (Mistral release~\cite{nemochonkflash}, 36 MoE layers $\times$ 512 experts + MTP), DeepSeek-V4-Flash~\cite{deepseekv4flash} (43 layers $\times$ 256 experts + MTP), gpt-oss-120b~\cite{gptoss120b} (36 layers). Figure 1 shows one expert's exponents; Figure 4 the full spread distributions.
+\subsection{Scale statistics}\label{sec:spread}
 
-\begin{figure*}[t]\centering\includegraphics[width=\textwidth]{figures/png/fig1_scale_map.png}\caption{One NemoChonk-Flash expert's block exponents: raw (left) and relative to the row minimum (right).}\end{figure*}
+For each matrix row we measure the spread of its block exponents (max $-$ min) and the entropy H(e $-$ rowmin) of each exponent relative to the row minimum. We scan all rows of every expert matrix of NemoChonk-Nano (UltraMax pack, 14,336 experts), NemoChonk-Flash (Mistral release, 36 MoE layers $\times$ 512 experts + MTP), DeepSeek-V4-Flash~\cite{deepseekv4flash} (43 layers $\times$ 256 experts + MTP) and gpt-oss-120b~\cite{gptoss120b} (36 layers $\times$ 128 experts). Table~\ref{tab:spread} summarizes the results; Figure~\ref{fig:scalemap} shows one expert's exponents and Figure~\ref{fig:spread} the full spread distributions. In every matrix type at least 94\% of rows span at most 4 values, and each scale carries 0.99--1.77 bits of information instead of 8.
 
-\begin{figure*}[t]\centering\includegraphics[width=\textwidth]{figures/png/fig4_spread.png}\caption{Distribution of the exponent spread within a row, all experts.}\end{figure*}
 
-NemoChonk-Flash's w2 is the exception: 5.8\% of its rows span more than 4 values. These rows concentrate in the early MoE layers (18--47\% of rows in layers 5, 12, 16, 21; under 1\% from layer 33 on), the same layers that are dominated by dead neurons (Section 3.3).
+\begin{table}[tbp]\centering\small\caption{Exponent spread within a row (max $-$ min of the block exponents) and entropy of the exponents relative to the row minimum, over all rows of every expert matrix. Spread $\leq$ 1 means the row uses at most two distinct values. DeepSeek-V4-Flash stores packed FP4 with E8M0 block scales; the other models use MXFP4.}\label{tab:spread}\begin{tabularx}{\textwidth}{Xlllll}\toprule
+Model & Matrix & Spread $\leq$ 1 & $\leq$ 3 & > 3 (wide) & Entropy (bits)\\\midrule
+NemoChonk-Nano-95B-A7B & w1 & 89.2\% & 100\% & 0\% & $\approx$1\\
+ & w2 & 60.6\% & 99.92\% & 0.08\% & $\approx$1\\
+NemoChonk-Flash-422B-A24B & w1 & 80.7\% & 100\% & 0\% & 1.10\\
+ & w2 & 38.6\% & 94.2\% & 5.8\% & 1.77\\
+gpt-oss-120b & gate\_up & 40.7\% & 99.5\% & 0.49\% & 1.12\\
+ & down & 35.0\% & 99.7\% & 0.29\% & 1.17\\
+DeepSeek-V4-Flash & w1 & 90.9\% & $\approx$100\% & <0.01\% & 1.03\\
+ & w2 & 94.5\% & $\approx$100\% & <0.01\% & 1.00\\
+ & w3 & 90.4\% & $\approx$100\% & <0.01\% & 0.99\\
+\bottomrule\end{tabularx}\end{table}
+
+\begin{figure}[tbp]\centering\includegraphics[width=\textwidth]{figures/png/fig1_scale_map.png}\caption{One NemoChonk-Flash expert's block exponents: raw (left) and relative to the row minimum (right).}\label{fig:scalemap}\end{figure}
+
+\begin{figure}[tbp]\centering\includegraphics[width=\textwidth]{figures/png/fig4_spread.png}\caption{Distribution of the exponent spread within a row, over all experts of NemoChonk-Nano (UltraMax), NemoChonk-Flash and DeepSeek-V4-Flash. gpt-oss-120b is summarized in Table~\ref{tab:spread} only.}\label{fig:spread}\end{figure}
+
+NemoChonk-Flash's w2 is the exception: 5.8\% of its rows span more than 4 values. These rows concentrate in the early MoE layers (18--47\% of rows in layers 5, 12, 16, 21; under 1\% from layer 33 on), the same layers that are dominated by dead neurons (Section~\ref{sec:dead}).
 
 \subsection{Other structure we looked for (negative results)}
 
-Per-expert analysis of NemoChonk-Nano: no all-zero rows/columns in w1, no all-zero rows in w2, no fully dead 32-neuron blocks; information about a weight given its column is negligible ($-$0.005 bits in w1); the 8-bit trunk uses its full range (7.62 bits/value). Spare-code ideas (pair codes, wider pattern codes) either save <1\% or slow the kernel 3.6--5.8$\times$. 
+Per-expert analysis of NemoChonk-Nano: no all-zero rows/columns in w1, no all-zero rows in w2, no fully dead 32-neuron blocks; information about a weight given its column is negligible ($-$0.005 bits in w1); the 8-bit trunk uses its full range (7.62 bits/value). Spare-code ideas (pair codes, wider pattern codes) either save <1\% or slow the kernel 3.6--5.8$\times$.
 
-\subsection{Dead neurons}
+\subsection{Dead neurons}\label{sec:dead}
 
-A neuron whose column in the down projection is all $\pm$0 contributes nothing; its row in the up projection (and its scales) can be removed exactly.
+A neuron whose column in the down projection is all $\pm$0 contributes nothing; its row in the up projection (and its scales) can be removed exactly. Table~\ref{tab:dead} gives the rates we measured.
 
-\begin{table*}[t]\centering\small\begin{tabularx}{\textwidth}{Xll}\toprule
+
+\begin{table}[tbp]\centering\small\caption{Dead neurons (all-$\pm$0 columns of the down projection). NemoChonk-Flash: 16 of 512 experts sampled per layer; gpt-oss-120b and DeepSeek-V4-Flash: one layer each. In NemoChonk-Flash, layers 33--86 are mostly below 2\%.}\label{tab:dead}\begin{tabularx}{\textwidth}{Xll}\toprule
 Model & Activation & Dead neurons\\\midrule
-NemoChonk-Nano-95B (native MXFP4 experts, all 14,336) & relu$^2$ & 2.17\%\\
-NemoChonk-Nano-95B, official Ultra pack (11,218 MXFP4 experts) & relu$^2$ & 2.08\%\\
-NemoChonk-Flash-422B (Mistral release; 16 experts $\times$ 36 layers) & relu$^2$ & 16.7\% (layers 5--30: 14--76\%; layers 33--86: mostly <2\%)\\
+NemoChonk-Nano-95B, UltraMax pack (release MXFP4 experts, all 14,336) & relu$^2$ & 2.17\%\\
+NemoChonk-Nano-95B, official Ultra pack (11,218 fully MXFP4 experts) & relu$^2$ & 2.08\%\\
+NemoChonk-Flash-422B (Mistral release; 16 experts $\times$ 36 layers) & relu$^2$ & 16.7\% (14--76\% in layers 5--30)\\
 gpt-oss-120b & SwiGLU & 0 (layer 18, 128 experts)\\
 DeepSeek-V4-Flash & SwiGLU & 0 (layer 20, 256 experts)\\
-\bottomrule\end{tabularx}\end{table*}
+\bottomrule\end{tabularx}\end{table}
 
-The unmodified Nano pack has the same rate as the abliterated one: dead neurons are native to the model, not an artifact of fine-tuning. In both NemoChonk models they concentrate in the early MoE layers (Figure 6). In NemoChonk-Flash the first 12 MoE layers average 48\% dead neurons, and layer 16 reaches 75.6\%. The dead columns are scattered across each row (no block of 32 is entirely dead), so they are not visible in the scales. Counts were cross-checked on two independent encodings (Mistral safetensors and an independent GGUF conversion, matched layer by layer through their scale bytes): identical (6,969 dead of 57,344 in the same 8 experts).
+The UltraMax experts are byte-identical to the NemoChonk-Nano release (abliteration edits only trunk tensors), so these dead neurons are present in the released weights; the official pack's fully-MXFP4 experts give almost the same rate. In both NemoChonk models the dead neurons concentrate in the early MoE layers (Figure~\ref{fig:dead}). In NemoChonk-Flash the first 12 MoE layers average 48\% dead neurons, and layer 16 reaches 75.6\%. The dead columns are scattered across each row (no block of 32 is entirely dead), so they are not visible in the scales. Counts were cross-checked on two independent encodings (Mistral safetensors and an independent GGUF conversion, matched layer by layer through their scale bytes): identical (6,969 dead of 57,344 in the same 8 experts).
 
-\begin{figure*}[t]\centering\includegraphics[width=\textwidth]{figures/png/fig6_dead.png}\caption{Dead neurons per expert (NemoChonk-Nano) and per layer (NemoChonk-Flash).}\end{figure*}
+\begin{figure}[tbp]\centering\includegraphics[width=\textwidth]{figures/png/fig6_dead.png}\caption{Dead neurons per expert (NemoChonk-Nano, all experts) and per layer (NemoChonk-Flash, 16 experts sampled per layer).}\label{fig:dead}\end{figure}
 
-\section{Formats}
+\section{Formats}\label{sec:formats}
 
-\begin{itemize}
-\item \textbf{v2 (C\_MXFP4\_SQ):} u16 per row (base exponent, or index into a table of wide rows), 2-bit code per block, wide rows stored raw. Random access: one header + one code byte per block.
-\item \textbf{v3 (C\_MXFP4\_SQ3):} u8 header per row (mode + offset from a matrix minimum); 1-bit codes for rows spanning 2 values, a u16 index into 2-bit or raw side tables otherwise.
-\item \textbf{Dead-drop (C\_MXFP4\_SQD):} 512-byte live bitmap + 128-byte prefix counts; only live rows' nibbles and scales are stored.
-\item \textbf{w2 dead-column compaction (C\_MXFP4\_SQC, built; Section 5.4):} dead neurons are the same columns in every row of w2, so each 32-weight block has the same live count in every row. Storing only the live nibbles of each block, with the block's scale unchanged, is exact and keeps fixed-length rows (random access); a per-expert table of live counts per block replaces the bitmap. The w2 kernel then consumes the compact activation vector that the dead-dropped w1 already produces. Note that compacting columns \emph{across} block boundaries would not be lossless, because merged blocks would need different scales.
-\end{itemize}
+All layouts keep the 4-bit values unchanged and replace only the scale bytes (Figure~\ref{fig:layouts}); Figure~\ref{fig:worked} encodes one real row.
 
-\begin{figure*}[t]\centering\includegraphics[width=\textwidth]{figures/png/fig3_layouts.png}\caption{Scale-region layouts.}\end{figure*}
+\textbf{v2 (\texttt{C\_MXFP4\_SQ}).} Each row gets a u16 header holding either its base exponent or an index into a table of wide rows, followed by a 2-bit code per block (exponent = base + code). Rows that span more than 4 values are stored raw in the wide-row table. Random access needs one header and one code byte per block.
 
-\begin{figure*}[t]\centering\includegraphics[width=\textwidth]{figures/png/fig2_worked_example.png}\caption{Encoding one real row in v2 and v3.}\end{figure*}
-\begin{itemize}
-\item All formats are lossless by construction; verified by round trip on every expert (12,952 experts, 0 mismatches) and bit-identical kernel outputs.
-\end{itemize}
+\textbf{v3 (\texttt{C\_MXFP4\_SQ3}).} Each row gets a u8 header (mode plus an offset from a matrix minimum). Rows spanning 2 values store 1-bit codes in a fixed slot; other rows store in that slot a u16 index into a 2-bit table or a raw-row table.
+
+\textbf{Dead-drop (\texttt{C\_MXFP4\_SQD}).} A per-expert map (for 4,096 neurons, a 512-byte live bitmap plus 128 bytes of prefix counts) marks the live neurons, and only w1's live rows (values and scales, in v2 or v3) are stored.
+
+\textbf{w2 dead-column compaction (\texttt{C\_MXFP4\_SQC}, built; Section~\ref{sec:compaction}).} Dead neurons are the same columns in every row of w2, so each 32-weight block has the same live count in every row. Storing only the live values of each block, with the block's scale unchanged, is exact and keeps fixed-length rows (random access). A per-expert header holds the live bitmap and a u16 nibble offset for every group of 8 columns (1,600 bytes for 4,096 columns). The w2 kernel then consumes the compact activation vector that the dead-dropped w1 already produces. Compacting columns \emph{across} block boundaries would not be lossless, because merged blocks would need different scales.
+
+All formats are lossless by construction. A round trip matched every expert of the CHiPS pack (12,952 experts with MXFP4 matrices) and of the UltraMax pack (14,336 experts) with 0 mismatches, and kernel outputs are bit-identical (Section~\ref{sec:results}).
+
+\begin{figure}[tbp]\centering\includegraphics[width=\textwidth]{figures/png/fig3_layouts.png}\caption{Scale-region layouts.}\label{fig:layouts}\end{figure}
+
+\begin{figure}[tbp]\centering\includegraphics[width=\textwidth]{figures/png/fig2_worked_example.png}\caption{Encoding one real row in v2 and v3.}\label{fig:worked}\end{figure}
 
 \subsection{Size results}
 
-\begin{table*}[t]\centering\small\begin{tabularx}{\textwidth}{XllXX}\toprule
-Model & v2 & v3 & best & entropy limit\\\midrule
-NemoChonk-Nano CHiPS & $-$3.7\% & $-$4.2\% & $-$5.0\% (with dead-drop) & $-$7.3\% (rANS over scales \emph{and} nibbles, bit-exact)\\
-NemoChonk-Nano UltraMax (native experts) & n/m & $-$4.63\% & $-$5.65\% (w1 dead-drop); $-$6.64\% (+ w2 column compaction) & \\
-NemoChonk-Nano UltraMax &  &  & $-$5.65\% (v3 + dead-drop) & \\
-NemoChonk-Flash-422B & $-$4.1\% & $-$4.4\% & $-$4.4\% (per-matrix best); \textbf{$-$12.3\%} with w1 dead-drop; \textbf{$-$20.2\%} with w2 column compaction (projected) & $-$4.7\%\\
-gpt-oss-120b & $-$4.2\% & $-$4.1\% & $-$4.2\% & $-$4.9\%\\
-DeepSeek-V4-Flash & $-$4.3\% & $-$5.0\% & $-$5.0\% & $-$5.0\%\\
-\bottomrule\end{tabularx}\end{table*}
+Table~\ref{tab:savings} and Figure~\ref{fig:savings} give the savings. v3 beats v2 except on gpt-oss-120b, where more rows span 3--4 values, and the best layout reaches 86--99\% of the scale entropy limit. Dead-drop adds about 1\% on NemoChonk-Nano and a projected 8\% on NemoChonk-Flash.
 
-\begin{figure*}[t]\centering\includegraphics[width=\textwidth]{figures/png/fig5_savings.png}\caption{Lossless savings by model and layout.}\end{figure*}
 
-\section{Zero-overhead GPU decoding}
+\begin{table}[tbp]\centering\small\caption{Lossless saving on expert bytes (dead-drop columns add to v3), as a share of each pack's expert bytes. NemoChonk-Flash dead-neuron columns are projected from the sampled rates of Table~\ref{tab:dead} and build on the per-matrix best of v2 and v3 ($-$4.42\%). $^\dagger$rANS over scales and values together, bit-exact; not a scales-only limit. $^\ddagger$Projected. n/m: not measured.}\label{tab:savings}\begin{tabularx}{\textwidth}{Xlllll}\toprule
+Model & v2 & v3 & + w1 dead-drop & + w2 compaction & Entropy limit\\\midrule
+NemoChonk-Nano (CHiPS pack) & $-$3.71\% & $-$4.15\% & $-$4.96\% & --- & $-$7.3\%$^\dagger$\\
+NemoChonk-Nano (UltraMax pack) & n/m & $-$4.63\% & $-$5.65\% & $-$6.64\% & ---\\
+NemoChonk-Flash-422B & $-$4.10\% & $-$4.35\% & $-$12.35\%$^\ddagger$ & $-$20.18\%$^\ddagger$ & $-$4.68\%\\
+gpt-oss-120b & $-$4.22\% & $-$4.09\% & --- & --- & $-$4.92\%\\
+DeepSeek-V4-Flash & $-$4.29\% & $-$4.97\% & --- & --- & $-$5.02\%\\
+\bottomrule\end{tabularx}\end{table}
+
+\begin{figure}[tbp]\centering\includegraphics[width=\textwidth]{figures/png/fig5_savings.png}\caption{Lossless savings by model and layout. In panel (b), the NemoChonk-Flash dead-neuron savings are projected from the sampled rates of Table~\ref{tab:dead}.}\label{fig:savings}\end{figure}
+
+\section{Zero-overhead GPU decoding}\label{sec:gpu}
 
 \subsection{The naive design and why it fails}
 
@@ -115,33 +133,29 @@ Decoding the scale inside every weight load (header $\rightarrow$ code $\rightar
 
 \subsection{Decode-once prologue}
 
-\begin{itemize}
-\item Decode (GEMV-like, int8 dp4a kernels): each block decodes the exponents of its rows once into shared memory (3 KB for w1, 2 KB for w2), branch-free with all first-level loads issued together; the main loop is identical to the raw-format loop minus the scale loads. Raw MXFP4 keeps its original path.
-\item Prefill (FP16 tensor cores): a per-row descriptor (pointer, bits per block, base) computed once per work item; each K tile's 256 exponents are decoded one per thread into a double-buffered 512-byte table.
-\item Result: register counts identical to the uncompressed baseline (64/64, 64/79, 80, 128/96) while one kernel handles all five layouts.
-\end{itemize}
+The fix is to decode each scale once per thread block instead of once per load. In the decode kernels (GEMV-like, int8 dp4a), each thread block first decodes the exponents of its rows into shared memory (3 KB for w1, 2 KB for w2), branch-free and with all first-level loads issued together; the main loop is then the raw-format loop minus the scale loads. Raw MXFP4 keeps its original path. In the prefill kernels (FP16 tensor cores), a per-row descriptor (pointer, bits per block, base) is computed once per work item, and each K tile's 256 exponents are decoded one per thread into a double-buffered 512-byte table. Register counts are identical to the uncompressed baseline (64/64, 64/79, 80, 128/96), and one kernel handles all five layouts.
 
-\subsection{Results (V100 32 GB, PCIe x8, 2$\times$ Xeon E5-2699 v3)}
+\subsection{Results (V100 32 GB, PCIe x8, 2$\times$ Xeon E5-2699 v3)}\label{sec:results}
 
-Kernel level, one real layer (512 experts), outputs bit-identical in every case:
+\textbf{Kernel level.} Table~\ref{tab:kernels} and Figure~\ref{fig:kernels} time the expert kernels on one real layer (layer 3 of the UltraMax pack, 512 experts); outputs are bit-identical in every case. Layer 3 has far more dead neurons than the pack average (2.2\%), so its dead-drop sizes overstate the pack-wide gain. The kernels are not free in isolation. Prefill is 2.5--8\% faster than raw for every squeezed layout, and decode w2 is within $-$4\% to +1\% of raw at T=8 but 6--11\% slower at T=1. Decode w1 is 9--27\% slower (worst at T=1 with dead-drop): the exponent prologue adds about two dependent memory round trips before the first row group. A branch-free prologue that issues all of a row's loads at once, combined with a two-deep weight prefetch, left w1 unchanged and slowed w2 (T=1 26.6 $\rightarrow$ 31.2 $\mu$s, T=8 174 $\rightarrow$ 186 $\mu$s), so it was dropped. Because w1 is about 8\% of decode GPU time, its cost is about 1--2\% of decode, below the end-to-end run-to-run spread.
 
-\begin{table*}[t]\centering\small\begin{tabularx}{\textwidth}{Xlll}\toprule
-Layout (bytes vs raw) & Decode w1, T=1 / T=8 & Decode w2, T=1 / T=8 & Prefill T=256 / T=4096\\\midrule
+
+\begin{table}[tbp]\centering\small\caption{Expert kernel times on one real layer (UltraMax layer 3, 512 experts) on the V100. Bytes are relative to raw MXFP4 for this layer; outputs are bit-identical.}\label{tab:kernels}\begin{tabularx}{\textwidth}{Xlll}\toprule
+Layout (bytes vs raw) & w1 decode, T=1 / 8 & w2 decode, T=1 / 8 & Prefill, T=256 / 4096\\\midrule
 raw MXFP4 (100\%) & 27.2 / 177.4 $\mu$s & 25.0 / 179.0 $\mu$s & 8.97 / 26.69 ms\\
 v2 (95.9\%) & 31.3 / 194.0 $\mu$s & 26.6 / 174.9 $\mu$s & 8.62 / 25.82 ms\\
 v2 + dead-drop (91.2\%) & 33.5 / 205.4 $\mu$s & 26.8 / 171.3 $\mu$s & 8.23 / 25.53 ms\\
 v3 (95.5\%) & 32.0 / 197.6 $\mu$s & 27.7 / 180.1 $\mu$s & 8.60 / 26.02 ms\\
 v3 + dead-drop (90.8\%) & 34.6 / 209.2 $\mu$s & 27.6 / 176.2 $\mu$s & 8.23 / 25.62 ms\\
-\bottomrule\end{tabularx}\end{table*}
+\bottomrule\end{tabularx}\end{table}
 
-Layer 3 has far more dead neurons than the pack average (2.2\%), so its dead-drop sizes overstate the pack-wide gain. Prefill is faster than raw for every squeezed layout, and decode w2 is neutral. Decode w1 remains 10--18\% slower: the exponent prologue adds about two dependent memory round trips before the first row group. A branch-free prologue that issues all of a row's loads at once, combined with a two-deep weight prefetch, left w1 unchanged and slowed w2 (T=1 26.6 $\rightarrow$ 31.2 $\mu$s, T=8 174 $\rightarrow$ 186 $\mu$s), so it was dropped. Because w1 is about 8\% of decode GPU time, its remaining cost is about 1\% of decode, within run-to-run noise end to end.
+\begin{figure}[tbp]\centering\includegraphics[width=\textwidth]{figures/png/fig7_kernels.png}\caption{Kernel time vs raw MXFP4 (V100, one layer, 512 experts).}\label{fig:kernels}\end{figure}
 
-\begin{figure*}[t]\centering\includegraphics[width=\textwidth]{figures/png/fig7_kernels.png}\caption{Kernel time vs raw MXFP4 (V100, one layer, 512 experts).}\end{figure*}
+\textbf{End to end.} The per-format kernels were ported to the production engine (opt61 $\rightarrow$ opt62) and A/B-tested on the deployed configuration: the NemoChonk-Nano UltraMax pack (native MXFP4 experts), CPU experts on, speculative decoding on sampled requests, the vision encoder on a second GPU, and the conversation cache, at temperature 0.7 with seed 42. Runs alternated between the two engines, two runs each, and opt62 with the squeeze off served as a same-engine control (one run). Table~\ref{tab:ab} gives the results.
 
-End to end, the per-format kernels were ported to the production engine (Strata opt61 $\rightarrow$ opt62) and A/B-tested on the deployed configuration: the NemoChonk-Nano UltraMax pack (native MXFP4 experts), speculative decoding on sampled requests, the vision encoder on a second GPU, and the conversation cache, at temperature 0.7 with seed 42. Runs alternated between the two engines.
 
-\begin{table*}[t]\centering\small\begin{tabularx}{\textwidth}{Xlll}\toprule
- & Baseline (opt61, 2 runs) & v3 + dead-drop (opt62, 2 runs) & opt62 without squeeze\\\midrule
+\begin{table}[tbp]\centering\small\caption{End-to-end A/B on the deployed configuration (NemoChonk-Nano UltraMax pack). opt61: baseline, 2 runs. opt62: v3 + dead-drop, 2 runs. Control: opt62 with the squeeze off, 1 run.}\label{tab:ab}\begin{tabularx}{\textwidth}{Xlll}\toprule
+ & opt61 & opt62 & Control\\\midrule
 Experts & 47,916 MB & 45,208 MB ($-$5.65\%) & 47,916 MB\\
 Expert slots in VRAM & 7,709 & 8,203 (+6.4\%) & 7,709\\
 Decode, short prompts (tok/s) & 107.0 / 108.3 & 111.6 / 106.9 & 110.4\\
@@ -149,71 +163,78 @@ Time to first token, short prompts & 0.274 / 0.280 s & 0.212 / 0.250 s & 0.245 s
 Time to first token, 573-token prompt & 0.84 / 0.91 s & 0.71 / 0.82 s & 0.75 s\\
 Mid-prompt prefill (engine) & 5.28 / 5.49 s & 4.93 / 4.95 s & 5.29 s\\
 Expert copies over PCIe, mid prompt & 23.5 GiB & 21.0 GiB & 23.5 GiB\\
-\bottomrule\end{tabularx}\end{table*}
+\bottomrule\end{tabularx}\end{table}
 
-Decode is neutral (+1.5\% mean, inside the $\pm$3\% run-to-run spread); prefill of mid-length prompts is about 8\% faster, with 11\% fewer expert bytes copied over PCIe. A later window repeated the opt62 configuration (109.7 / 113.4 tok/s decode, 5.16 / 4.89 s mid prefill), consistent with these numbers. Earlier runs of the same kernels on a research build and a different pack (CHiPS Ultra) gave the same picture: decode within $\pm$3\% of the uncompressed engine with CPU experts on or off, and mid-prompt prefill 4--5.5\% faster. The configuration was deployed on the test server.
+Decode is neutral: +1.5\% against opt61 and $-$1.0\% against the control, inside the $\pm$3\% run-to-run spread. Prefill of mid-length prompts is 7--8\% faster (7\% against the control, 8\% against opt61), with 11\% fewer expert bytes copied over PCIe. A later window repeated the opt62 configuration (109.7 / 113.4 tok/s decode, 5.16 / 4.89 s mid prefill), consistent with these numbers. Earlier runs of the same kernels on a research build and a different pack (CHiPS) gave the same picture: decode within $\pm$3\% of the uncompressed engine with CPU experts on or off, and mid-prompt prefill 4--5.5\% faster. The configuration was deployed on the test server. With two runs per engine these are point estimates, not confidence intervals.
 
-\subsection{Negative result: exact column compaction}
+\subsection{Negative result: exact column compaction}\label{sec:compaction}
 
-Removing w2's dead columns (Section 4) is exact and keeps rows fixed-length, and we implemented it end to end. On the GPU, each 8-weight word is read from its own nibble offset (two loads and a funnel shift); the existing PRMT decode converts it to int8, and two more PRMTs from a 256-entry shared table put the bytes back on their columns, so the dp4a arithmetic and the outputs are unchanged. On the CPU, compacted rows are re-expanded with BMI2 \texttt{pdep} into a cache-resident block. Outputs are bit-identical on GPU (decode and both prefill paths) and CPU (3,186 AVX2 runs), and the structure check passes on all 14,336 UltraMax experts.
+Removing w2's dead columns (Section~\ref{sec:formats}) is exact and keeps rows fixed-length, and we implemented it end to end. On the GPU, each 8-weight word is read from its own nibble offset (two loads and a funnel shift); the existing PRMT decode converts it to int8, and two more PRMTs from a 256-entry shared table put the bytes back on their columns, so the dp4a arithmetic and the outputs are unchanged. On the CPU, compacted rows are re-expanded with BMI2 \texttt{pdep} into a cache-resident block. Outputs are bit-identical on GPU (decode and both prefill paths) and CPU (3,186 AVX2 runs), and the structure check passes on all 14,336 UltraMax experts.
 
-\begin{table*}[t]\centering\small\begin{tabularx}{\textwidth}{Xll}\toprule
+Table~\ref{tab:compaction} shows the cost. The w2 decode kernel becomes 35--50\% slower, the prefill expert kernel 22\% slower, and end-to-end decode drops by 15--17\%.
+
+
+\begin{table}[tbp]\centering\small\caption{Exact w2 column compaction against v3 + w1 dead-drop on the NemoChonk-Nano UltraMax pack. Kernel times on layer 3; end-to-end decode on the deployed configuration with CPU experts on (two runs each).}\label{tab:compaction}\begin{tabularx}{\textwidth}{Xll}\toprule
  & v3 + w1 dead-drop & + w2 column compaction\\\midrule
 UltraMax experts & $-$5.65\% & $-$6.64\%\\
 Decode w2 kernel, T=1 / T=8 & 27.9 / 177 $\mu$s & 37.8 / 265 $\mu$s\\
 Prefill expert kernel, T=4096 & 25.5 ms & 31.1 ms\\
-End-to-end decode (live config, CPU experts on) & 109.7--113.4 tok/s & 93.6--94.1 tok/s\\
-\bottomrule\end{tabularx}\end{table*}
+End-to-end decode (tok/s) & 109.7 / 113.4 & 93.6 / 94.1\\
+\bottomrule\end{tabularx}\end{table}
 
 The loss comes from breaking word alignment: every word needs extra loads and permutes, and the CPU path, which computes about half of decode work on this machine, re-expands every row it touches. With 2.2\% dead neurons the format saves only 1\% more. For models like NemoChonk-Flash, where it would save about 8\% more, the format needs kernels that consume compact rows directly. That is future work.
 
-\section{Beyond MX formats: GGUF}
+\section{Beyond MX formats: GGUF}\label{sec:gguf}
 
-\begin{table*}[t]\centering\small\begin{tabularx}{\textwidth}{Xll}\toprule
+We also estimated the scale redundancy of llama.cpp formats on one model, Muse-Glimmer-1.5-30B, in three GGUF quantizations (Table~\ref{tab:gguf}). These are entropy estimates, not implemented formats. Q4\_K converted from QAT/NVFP4 weights has nearly constant sub-scales, so row-local coding would save about 4.8\%. Optimized 2-bit and 3-bit quantizers already use their scale bits densely and would gain only 1--2\% of their IQ tensors.
+
+
+\begin{table}[tbp]\centering\small\caption{Estimated lossless saving on GGUF scale data (entropy estimates; formats not implemented).}\label{tab:gguf}\begin{tabularx}{\textwidth}{Xll}\toprule
 Model / format & Scale side-data & Estimated lossless saving\\\midrule
 Muse-Glimmer-1.5-30B UD-Q4\_K\_XL (Q4\_K)~\cite{museglimmerud} & 11.1\% & $\approx$4.8\% (sub-scales carry 0.76 of 6 bits)\\
 Muse-Glimmer-1.5-30B GSQ-RCO IQ2\_XS (IQ2/IQ3 mix)~\cite{museglimmergsq} & 6--13.5\% & $\approx$2.0\% of IQ tensors\\
 Muse-Glimmer-1.5-30B GSQ-RCO IQ3\_S & 5.5--13.5\% & $\approx$1.3\% of IQ tensors\\
-\bottomrule\end{tabularx}\end{table*}
-
-Entropy estimates, not implemented formats. Q4\_K converted from QAT/NVFP4 weights has nearly constant sub-scales; optimized 2-bit quantizers already use their scale bits densely.
+\bottomrule\end{tabularx}\end{table}
 
 \section{Related work}
 
-\textbf{Lossless compression of floating-point weights.} ZipNN~\cite{hershcovitch2024zipnn} separates and entropy-codes the skewed exponent bytes of FP32/BF16 checkpoints, typically saving about 33\% (up to >50\%) for storage and transfer. DFloat11~\cite{zhang2025dfloat11} Huffman-codes the BF16 exponent (about 2.6 bits of information in 8) for about 30\% smaller models, with hierarchical in-SRAM lookup tables for GPU decoding; its README reports batch-1 inference about 2x slower than BF16. Huff-LLM~\cite{yubeaton2025hufflm} keeps Huffman-coded weights end to end with custom hardware (FPGA prototype, up to 32\% smaller). These works target \emph{unquantized} formats and use variable-length codes; ours targets already-quantized checkpoints with fixed-width layouts and no measured inference cost.
+\textbf{Lossless compression of floating-point weights.} ZipNN~\cite{hershcovitch2024zipnn} separates and entropy-codes the skewed exponent bytes of FP32/BF16 checkpoints, typically saving about 33\% (up to >50\%) for storage and transfer. DFloat11~\cite{zhang2025dfloat11} Huffman-codes the BF16 exponent (about 2.6 bits of information in 8) for about 30\% smaller models, with hierarchical in-SRAM lookup tables for GPU decoding; its README reports batch-1 inference about 2$\times$ slower than BF16. Huff-LLM~\cite{yubeaton2025hufflm} keeps Huffman-coded weights end to end with custom hardware (FPGA prototype, up to 32\% smaller). These works target \emph{unquantized} formats and use variable-length codes; ours targets already-quantized checkpoints with fixed-width layouts and no measurable end-to-end inference cost.
 
-\textbf{Lossless compression of low-precision formats and their scales.} Closest to us, Heilper and Singer~\cite{heilper2025lossless} Huffman-code separated exponent streams of BF16 checkpoint deltas, FP8 E4M3 weights and K/V caches, and --- for FP4 --- only the scale stream, concluding that the 4-bit values "do not exhibit consistent statistical redundancy". Their single FP4 data point is DeepSeek-R1 in NVFP4 (FP8 E4M3 scales, 10\% of bytes, about 5\% overall saving). They never evaluate E8M0/UE8M0 power-of-two scales, do not analyze row-wise scale correlation (only noting "smooth distributions or repeated patterns"), report no encode/decode throughput or inference integration (left to future work), and do not consider dead neurons. We differ on all four: E8M0 MX scales with explicit row-local structure, fixed-width random-access layouts instead of Huffman, a fused GPU path with measured zero overhead in decode and prefill, and exact dead-neuron removal.
+\textbf{Lossless compression of low-precision formats and their scales.} Closest to us, Heilper and Singer~\cite{heilper2025lossless} Huffman-code separated exponent streams of BF16 checkpoint deltas, FP8 E4M3 weights and K/V caches, and --- for FP4 --- only the scale stream, concluding that the 4-bit values ``do not exhibit consistent statistical redundancy''. Their single FP4 data point is DeepSeek-R1 in NVFP4 (FP8 E4M3 scales, 10\% of bytes, about 5\% overall saving). They never evaluate E8M0/UE8M0 power-of-two scales, do not analyze row-wise scale correlation (only noting ``smooth distributions or repeated patterns''), report no encode/decode throughput or inference integration (left to future work), and do not consider dead neurons. We differ on all four: E8M0 MX scales with explicit row-local structure, fixed-width random-access layouts instead of Huffman, a fused GPU path with no measurable end-to-end overhead (decode within noise, prefill faster), and exact dead-neuron removal.
 
-\textbf{Entropy bounds of quantized weights.} Finn's measurement study~\cite{finn2026wasted} reports that MXFP4 per-block scales carry only 0.03--0.10 bits of entropy per element of the 0.25 allocated, and that the remaining redundancy in fixed-length formats could be recovered by variable-length coding. Our scale entropy (about 1.0--1.4 bits per scale relative to the row minimum, i.e. about 0.03--0.04 bits per element plus row headers) is consistent with the low end, and we show most of it can be recovered \emph{without} variable-length coding. Tan et al.~\cite{tan2026shannon} rANS-code element codes of bf16, FP8-E5M2, INT8, FP4-E2M1, INT4, SmoothQuant-8 and AWQ-4 weights with one 12-bit codebook per layer, reaching within 0.01--0.1 bits of the order-0 bound. Decoding is a fused CUTLASS/DietGPU kernel on A100/H200 in independent tiles; it stays within about 1.0--1.1x of CUTLASS GEMM only at large batch (decoder-bound at small batch), and the end-to-end gains (1.1--1.6x throughput in SGLang) come from fitting larger batches, with higher time per output token. They treat per-group scales only as metadata and do not cover MXFP4/NVFP4/GGUF or E8M0 scales. Our approach is complementary: fixed-width layouts with zero overhead at batch size 1, aimed at memory-bound single-user decode with partial expert residency. Their 4-bit entropy figures (about 0.6--1.0 bits per INT4/FP4 code, labelled "6--10x") are not defined as a formula. They are computed per tensor over individual codes, and it is not stated whether the 4-bit weights are released group-quantized checkpoints or bf16 weights cast by the authors. No achieved size is reported for any 4-bit format. Such low values are inconsistent with measurements on released block-quantized checkpoints, where element codes are near full entropy (Finn; Heilper and Singer; our MXFP4 nibbles). We therefore do not compare against those numbers. Mao et al.~\cite{mao2024compressibility} show that INT8-quantized weights plus a lossless entropy coder shrink roughly 8x relative to FP16 and conjecture that higher accuracy goes with lower compressibility; a follow-up~\cite{wang2025double} applies a second compression stage to quantized models for memory savings. Both use variable-length coding of element codes. rANS on top of MLX 4-bit weights has been prototyped publicly (ml-explore/mlx discussion \#3040).
+\textbf{Entropy bounds of quantized weights.} Finn's measurement study~\cite{finn2026wasted} reports that MXFP4 per-block scales carry only 0.03--0.10 bits of entropy per element of the 0.25 allocated, and that the remaining redundancy in fixed-length formats could be recovered by variable-length coding. Our scale entropy (about 1.0--1.8 bits per scale relative to the row minimum, i.e. about 0.03--0.06 bits per element plus row headers) is consistent with the low end, and we show most of it can be recovered \emph{without} variable-length coding. Tan et al.~\cite{tan2026shannon} rANS-code element codes of bf16, FP8-E5M2, INT8, FP4-E2M1, INT4, SmoothQuant-8 and AWQ-4 weights with one 12-bit codebook per layer, reaching within 0.01--0.1 bits of the order-0 bound. Decoding is a fused CUTLASS/DietGPU kernel on A100/H200 in independent tiles; it stays within about 1.0--1.1$\times$ of CUTLASS GEMM only at large batch (decoder-bound at small batch), and the end-to-end gains (1.1--1.6$\times$ throughput in SGLang) come from fitting larger batches, with higher time per output token. They treat per-group scales only as metadata and do not cover MXFP4/NVFP4/GGUF or E8M0 scales. Our approach is complementary: fixed-width layouts with no measurable end-to-end overhead at batch size 1, aimed at memory-bound single-user decode with partial expert residency. Their 4-bit entropy figures (about 0.6--1.0 bits per INT4/FP4 code, labelled ``6--10x'') are not defined as a formula. They are computed per tensor over individual codes, and it is not stated whether the 4-bit weights are released group-quantized checkpoints or bf16 weights cast by the authors. No achieved size is reported for any 4-bit format. Such low values are inconsistent with measurements on released block-quantized checkpoints, where element codes are near full entropy (Finn; Heilper and Singer; our MXFP4 nibbles). We therefore do not compare against those numbers. Mao et al.~\cite{mao2024compressibility} show that INT8-quantized weights plus a lossless entropy coder shrink roughly 8$\times$ relative to FP16 and conjecture that higher accuracy goes with lower compressibility; a follow-up~\cite{wang2025double} applies a second compression stage to quantized models for memory savings. Both use variable-length coding of element codes. rANS on top of MLX 4-bit weights has been prototyped publicly~\cite{mlx3040}.
 
 \textbf{Entropy-coded lossy quantizers.} EntroPack~\cite{zhang2026entropack} combines E8-lattice quantization with conditional rANS coding at arbitrary bitrates; it is lossy and has no per-block scales, with reconstruction overhead that is large at batch size 1 and shrinks at large token counts. Classic Deep Compression~\cite{han2016deep} Huffman-codes pruned and quantized weights.
 
 \textbf{Dead neurons and expert pruning.} Dead ReLU units are well known (e.g. Synaptic Stripping~\cite{whitaker2023synaptic}; DemP~\cite{dufortlabbe2025demon}, which prunes neurons that never activate). MoE pruning methods remove whole experts (REAP~\cite{lasby2025reap}; MoE-Pruner~\cite{xie2024moepruner}) or neurons inside experts, but these are \emph{lossy} and activation-driven. We remove only neurons that are provably inert (an all-$\pm$0 down-projection column), so outputs are bit-identical; we found no prior report of exactly-zero columns in relu$^2$ MoE checkpoints. Squared ReLU~\cite{so2021primer} is known to give highly sparse \emph{activations} --- 84--98\% in one study~\cite{haziza2025sparsity} --- and ReLU-family activations make neuron activity predictable~\cite{zhang2024relu2,mirzadeh2023relu}. Those works exploit input-dependent zeros at runtime; we exploit \emph{weight-level}, input-independent zeros, which are exact and need no predictor.
 
-\textbf{Positioning.} To our knowledge, no prior work (a) compresses E8M0 MX scales with fixed-width random-access layouts, (b) demonstrates zero measured overhead in both decode and prefill kernels, or (c) combines this with exact dead-neuron removal. The individual observations --- skewed exponents, compressible scales, dead ReLU units --- are known; the contribution is the format and kernel design that makes the saving free, plus the cross-model evidence.
+\textbf{Positioning.} To our knowledge, no prior work (a) compresses E8M0 MX scales with fixed-width random-access layouts, (b) shows no measurable end-to-end overhead in decode together with a prefill speed-up, or (c) combines this with exact dead-neuron removal. The individual observations --- skewed exponents, compressible scales, dead ReLU units --- are known; the contribution is the format and kernel design that makes the saving free, plus the cross-model evidence.
 
 \section{Limitations}
 
 \begin{itemize}
-\item Savings are modest (4--5\%); value comes from being exact and free at inference.
-\item GPU results on one older architecture (Volta); CPU path verified bit-identical but its speed was not isolated. End-to-end differences below $\pm$3\% are within run-to-run noise.
+\item Savings from scales are modest (4--5\%); their value comes from being exact and free at inference.
+\item GPU results come from one older architecture (Volta) on one machine; the CPU path is verified bit-identical but its speed was not isolated.
+\item The end-to-end A/B uses two runs per engine plus a repeat window; differences below $\pm$3\% are within run-to-run noise, and we report no confidence intervals.
+\item In isolation the decode kernels are not free (w1 9--27\% slower, w2 up to 11\% slower at T=1); the end-to-end result relies on them being a small share of decode time.
 \item Scale scans cover full models; NemoChonk-Flash dead-neuron rates come from 16 of 512 experts per layer, and its 12.3\% / 20.2\% totals are projections, not packed sizes.
-\item Exact w2 column compaction is implemented but slower than it is worth with aligned-word kernels (Section 5.4).
-\item Dead-neuron counts may depend on fine-tuning/abliteration.
+\item Exact w2 column compaction is implemented but slower than it is worth with aligned-word kernels (Section~\ref{sec:compaction}).
+\item Dead-neuron rates are model-specific: we measured them on released weights only, and other fine-tunes of the same models may differ.
 \end{itemize}
 
 \section{Conclusion}
 
-Block-quantized LLM checkpoints are not as dense as their bit widths suggest. The UE8M0 scales of MX formats carry about one bit of information per block relative to their row, and relu$^2$ MoE models carry a small number of neurons that are provably inert. Both can be removed losslessly with simple fixed-width layouts that keep random access. The engineering lesson is that such formats are only free if decoding is moved out of the inner loop: decoding each block's exponents once into shared memory restores the baseline register budget and makes the compressed formats as fast as the uncompressed one in decode and faster in prefill, whereas the obvious per-load decoder loses up to 17\% of decode throughput. The scale saving, 4--5\% of expert bytes across four model families, is modest but costs nothing in quality or speed, and it composes with any lossy quantizer that emits MX-style scales. Dead neurons are model-specific but can be large: in NemoChonk-Flash-422B they make up 16.7\% of all expert neurons, and removing them exactly would bring the lossless saving to 12.3\%, and to about 20\% with column compaction of the down projection, which we built but which needs compact-native kernels to pay off. Aggressive 2-bit codebook quantizers already use their scale bits densely and gain little.
+Block-quantized LLM checkpoints are not as dense as their bit widths suggest. The UE8M0 scales of MX formats carry one to two bits of information per block relative to their row, and relu$^2$ MoE models carry a number of neurons that are provably inert. Both can be removed losslessly with simple fixed-width layouts that keep random access. The engineering lesson is that such formats are only free if decoding is moved out of the inner loop: decoding each block's exponents once into shared memory restores the baseline register budget and makes the compressed formats as fast as the uncompressed one in end-to-end decode and faster in prefill, whereas the obvious per-load decoder loses up to 17\% of decode throughput. The scale saving, 4--5\% of expert bytes across four models from three families, is modest but costs nothing in quality or end-to-end speed, and it composes with any lossy quantizer that emits MX-style scales. Dead neurons are model-specific but can be numerous: in NemoChonk-Flash-422B they make up an estimated 16.7\% of all expert neurons, and removing them exactly would bring the lossless saving to a projected 12.3\%, and to about 20\% with column compaction of the down projection, which we built but which needs compact-native kernels to pay off. Aggressive 2-bit codebook quantizers already use their scale bits densely and gain little.
+
+\section*{Artifacts}
+
+Tools (scan, study, rANS limit, sqcheck, pfbench), format headers and kernel patches are released under the MIT licence, matching the Strata engine they patch. The paper text and figures are released under CC BY 4.0. Code, figure scripts and scan results: \url{https://github.com/aleesposito85/free-bytes}, archived on Zenodo at \url{https://doi.org/10.5281/zenodo.25737812}; the formats and kernels are also offered upstream to Strata as a pull request.
 
 \section*{Acknowledgments}
 
 The author thanks Katie and Erin for their support and encouragement.
 
-\section{Artifacts}
-
-Tools (scan, study, rANS limit, sqcheck, pfbench), format headers and kernel patches are released under the MIT licence, matching the Strata engine they patch. The paper text and figures are released under CC BY 4.0. Code, figure scripts and scan results: \url{https://github.com/aleesposito85/free-bytes}, archived on Zenodo at \url{https://doi.org/10.5281/zenodo.25737812}; the formats and kernels are also offered upstream to Strata as a pull request.
-
+\FloatBarrier
 \bibliographystyle{plain}
 \bibliography{refs}
 \end{document}

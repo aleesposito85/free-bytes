@@ -123,7 +123,7 @@ def fig_savings():
     r = json.load(open(os.path.join(DATA, "results.json")))
     models = r["models"]
     s = Svg(820, 380)
-    s.text(20, 22, "Lossless saving on expert bytes (full-model scans)", 13, weight="bold")
+    s.text(20, 22, "Lossless saving on expert bytes (full-model scale scans)", 13, weight="bold")
     s.text(20, 44, "(a) Scale layouts only", 11, INK2)
     x0, y0, H, xr = 60, 60, 220, 470
     vmax = 6.0
@@ -138,7 +138,7 @@ def fig_savings():
         for j, (k, c) in enumerate([("v2", SER[0]), ("v3", SER[1])]):
             v = mdl[k]; h = v / vmax * H
             s.rect(gx + j * bw + 1, y0 + H - h, bw - 2, h, c, rx=2)
-            s.text(gx + j * bw + bw / 2, y0 + H - h + 13, f"{v:.1f}", 9, "#ffffff", "middle")
+            s.text(gx + j * bw + bw / 2, y0 + H - h + 13, f"{v:.2f}".rstrip("0").rstrip("."), 9, "#ffffff", "middle")
         if mdl.get("limit"):
             y = y0 + H - mdl["limit"] / vmax * H
             s.line(gx - 2, y, gx + 2 * bw + 2, y, INK, 1.5, "4 3")
@@ -164,7 +164,7 @@ def fig_savings():
             h = v / vmax * H
             if outline: s.rect(gx + j * bw + 1.5, y0 + H - h, bw - 3, h, "#ffffff", rx=2, stroke=c, sw=1.5)
             else: s.rect(gx + j * bw + 1, y0 + H - h, bw - 2, h, c, rx=2)
-            s.text(gx + j * bw + bw / 2, y0 + H - h - 4, f"{v:.1f}", 9, INK, "middle")
+            s.text(gx + j * bw + bw / 2, y0 + H - h - 4, f"{v:.2f}".rstrip("0").rstrip("."), 9, INK, "middle")
         for li, part in enumerate(mdl["name"].split("\n")):
             s.text(gx + 1.5 * bw, y0 + H + 14 + 11 * li, part, 9, INK, "middle")
     s.rect(x1 - 40, ly, 12, 12, SER[1], rx=2); s.text(x1 - 22, ly + 10, "scales", 10)
@@ -293,7 +293,7 @@ def fig_kernels():
     for j, (_, nm, c) in enumerate(modes):
         s.rect(x0 + j * 160, ly, 12, 12, c, rx=2)
         s.text(x0 + j * 160 + 18, ly + 10, nm, 10)
-    s.text(x0, ly + 34, "Lower is faster. Decode w1 keeps a 10–18% kernel cost (about 1% of decode); a branch-free prologue did not reduce it.", 10, INK2)
+    s.text(x0, ly + 34, "Lower is faster. Decode w1 keeps a 9–27% kernel cost (about 1–2% of decode time); a branch-free prologue did not reduce it.", 10, INK2)
     s.save("fig7_kernels.svg")
 
 
