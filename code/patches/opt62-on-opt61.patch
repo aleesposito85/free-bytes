@@ -1,0 +1,1897 @@
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_codec.cuh strata-v100-62/engine/src/nemochonk/ncx/ncx_codec.cuh
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_codec.cuh	2026-12-25 15:02:08.990186592 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_codec.cuh	2026-12-28 22:51:57.936534605 +0000
+@@ -40,12 +40,143 @@
+ #endif
+ #include <cstdint>
+ #include "ncx_iq_codec.cuh"
++#include "ncx_mxsq.hpp"
+ 
+ namespace ncx {
+ 
+-enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9 };
++enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9, DC_MXS = 10, DC_MXD = 12, DC_MXS3 = 13, DC_MXD3 = 14 };
+ // UE8M0 block scale: 2^(e-127); the pack defines e == 255 as 0 (not NaN / inf)
+ __device__ __forceinline__ float ue8m0_f(int e) { return e == 255 ? 0.0f : ldexpf(1.0f, e - 127); }
++__host__ __device__ __forceinline__ bool is_mx(int code) { return code == DC_MX || code == DC_MXS || code == DC_MXD || code == DC_MXS3 || code == DC_MXD3; }
++__host__ __device__ __forceinline__ bool mx_dead(int code) { return code == DC_MXD || code == DC_MXD3; }
++struct MxMat {
++    const uint8_t* m;
++    const uint8_t* sq;
++    int rows;
++    int fmt;  // 0 raw UE8M0 bytes, 1 C_MXFP4_SQ scales, 2 C_MXFP4_SQ3 scales
++};
++__device__ __forceinline__ MxMat mx_mat(int code, const uint8_t* base, int rows, int K) {
++    MxMat r;
++    r.fmt = code == DC_MX ? 0 : (code == DC_MXS3 || code == DC_MXD3) ? 2 : 1;
++    r.rows = rows;
++    r.m = base;
++    if (mx_dead(code)) {
++        r.rows = (int)reinterpret_cast<const uint16_t*>(base + 512)[63] + __popcll(reinterpret_cast<const uint64_t*>(base)[63]);
++        r.m = base + MXD_MAP;
++    }
++    r.sq = r.m + (size_t)r.rows * (K >> 1);
++    return r;
++}
++__device__ __forceinline__ int mx_srow(int code, const uint8_t* base, int row) {
++    if (!mx_dead(code)) return row;
++    const uint64_t w = reinterpret_cast<const uint64_t*>(base)[row >> 6];
++    if (!((w >> (row & 63)) & 1ull)) return -1;
++    return (int)reinterpret_cast<const uint16_t*>(base + 512)[row >> 6] + __popcll(w & ((1ull << (row & 63)) - 1ull));
++}
++__device__ __forceinline__ int mx_exp_of(const MxMat& M, int K, int srow, int blk) {
++    if (M.fmt == 0) return (int)M.sq[(size_t)srow * (K >> 5) + blk];
++    return M.fmt == 1 ? mxsq_exp(M.sq, M.rows, K, srow, blk) : mxs3_exp(M.sq, M.rows, K, srow, blk);
++}
++__device__ __forceinline__ void mx_load_s(const MxMat& M, int K, int srow, int blk, int q, uint32_t& nib8, int& e) {
++    if (srow < 0) {
++        nib8 = 0u;
++        e = 127;
++        return;
++    }
++    nib8 = *reinterpret_cast<const uint32_t*>(M.m + (size_t)srow * (K >> 1) + (size_t)blk * 16 + (size_t)q * 4);
++    e = mx_exp_of(M, K, srow, blk);
++}
++__device__ __forceinline__ void mx_load2(int code, const uint8_t* base, int rows, int K, int row, int blk, int q, uint32_t& nib8, int& e) {
++    nib8 = *reinterpret_cast<const uint32_t*>(base + (size_t)row * (K >> 1) + (size_t)blk * 16 + (size_t)q * 4);
++    const uint8_t* sq = base + (size_t)rows * (K >> 1);
++    e = code == DC_MX ? (int)sq[(size_t)row * (K >> 5) + blk] : code == DC_MXS3 ? mxs3_exp(sq, rows, K, row, blk) : mxsq_exp(sq, rows, K, row, blk);
++}
++__device__ __forceinline__ void mx_load(int code, const uint8_t* base, int rows, int K, int row, int blk, int q, uint32_t& nib8, int& e) {
++    mx_load_s(mx_mat(code, base, rows, K), K, mx_srow(code, base, row), blk, q, nib8, e);
++}
++// exponent source of one row of an MXFP4 matrix (codes 9/10/12/13/14, s < 0: dead row): e(blk) = base + ((src[(blk << lw) >> 3] >> ((blk << lw) & 7)) & m),
++// dsc = base | lw << 8 | m << 16
++__device__ __forceinline__ void mx_row_e(const MxMat& M, int K, int s, const uint8_t*& src, uint32_t& dsc) {
++    const uint8_t* sq = M.sq;
++    const int R = M.rows;
++    src = sq;
++    if (s < 0) { dsc = 127u; return; }
++    if (M.fmt == 0) { src = sq + (size_t)s * (K >> 5); dsc = (3u << 8) | (255u << 16); return; }
++    if (M.fmt == 1) {
++        const uint32_t h = *reinterpret_cast<const uint16_t*>(sq + 2 * (size_t)s);
++        const uint8_t* codes = sq + 2 * (size_t)R;
++        if (h & 0x8000u) { src = codes + (size_t)R * (K >> 7) + (size_t)(h & 0x7FFFu) * (K >> 5); dsc = (3u << 8) | (255u << 16); }
++        else { src = codes + (size_t)s * (K >> 7); dsc = (h & 0xFFu) | (1u << 8) | (3u << 16); }
++        return;
++    }
++    const uint32_t h = sq[4 + s];
++    const uint8_t* t1 = sq + 4 + R;
++    const uint8_t* slot = t1 + (size_t)s * (K >> 8);
++    const uint32_t base = (uint32_t)sq[0] + (h & 63u);
++    if ((h >> 6) == 0) { src = slot; dsc = base | (1u << 16); return; }
++    const uint32_t idx = (uint32_t)slot[0] | ((uint32_t)slot[1] << 8);
++    const uint8_t* t2 = t1 + (size_t)R * (K >> 8);
++    if ((h >> 6) == 1) { src = t2 + (size_t)idx * (K >> 7); dsc = base | (1u << 8) | (3u << 16); return; }
++    src = t2 + (size_t)((uint32_t)sq[1] | ((uint32_t)sq[2] << 8)) * (K >> 7) + (size_t)idx * (K >> 5);
++    dsc = (3u << 8) | (255u << 16);
++}
++__device__ __forceinline__ uint32_t mx_e_byte(const uint8_t* src, uint32_t dsc, int blk) { return src[((uint32_t)blk << ((dsc >> 8) & 3u)) >> 3]; }
++__device__ __forceinline__ int mx_e_val(uint32_t byte, uint32_t dsc, int blk) {
++    return (int)((dsc & 255u) + ((byte >> (((uint32_t)blk << ((dsc >> 8) & 3u)) & 7u)) & (dsc >> 16)));
++}
++// 4 bits -> bytes 0..3 holding one bit each
++__device__ __forceinline__ uint32_t mxq_spread4(uint32_t n) {
++    n = (n | (n << 14)) & 0x00030003u;
++    return (n | (n << 7)) & 0x01010101u;
++}
++// squeezed scales (M.fmt 1 or 2): UE8M0 exponents of blocks b0 .. b0+N-1 of compact row s -> dst (4-byte aligned; N multiple of 8, b0 multiple of 8)
++template <int K, int N>
++__device__ __forceinline__ void mxq_row_exps(const MxMat& M, int s, int b0, uint8_t* dst) {
++    const uint8_t* sq = M.sq;
++    const int R = M.rows;
++    uint32_t o[N / 4];
++    const uint8_t* raw = nullptr;
++    const uint8_t* c2 = nullptr;
++    uint32_t base;
++    if (M.fmt == 1) {
++        const uint32_t h = *reinterpret_cast<const uint16_t*>(sq + 2 * (size_t)s);
++        const uint8_t* codes = sq + 2 * (size_t)R;
++        base = h & 0xFFu;
++        if (h & 0x8000u) raw = codes + (size_t)R * (K >> 7) + (size_t)(h & 0x7FFFu) * (K >> 5);
++        else c2 = codes + (size_t)s * (K >> 7);
++    } else {
++        const uint32_t h = sq[4 + s];
++        const uint8_t* t1 = sq + 4 + R;
++        const uint8_t* slot = t1 + (size_t)s * (K >> 8);
++        base = (uint32_t)sq[0] + (h & 63u);
++        if ((h >> 6) == 0) {
++            #pragma unroll
++            for (int k = 0; k < N / 8; ++k) {
++                const uint32_t b = slot[(b0 >> 3) + k];
++                o[2 * k] = mxq_spread4(b & 15u) + base * 0x01010101u;
++                o[2 * k + 1] = mxq_spread4(b >> 4) + base * 0x01010101u;
++            }
++        } else {
++            const uint32_t idx = (uint32_t)slot[0] | ((uint32_t)slot[1] << 8);
++            const uint8_t* t2 = t1 + (size_t)R * (K >> 8);
++            if ((h >> 6) == 1) c2 = t2 + (size_t)idx * (K >> 7);
++            else raw = t2 + (size_t)((uint32_t)sq[1] | ((uint32_t)sq[2] << 8)) * (K >> 7) + (size_t)idx * (K >> 5);
++        }
++    }
++    if (raw) {
++        #pragma unroll
++        for (int k = 0; k < N / 4; ++k)
++            o[k] = (uint32_t)raw[b0 + 4 * k] | ((uint32_t)raw[b0 + 4 * k + 1] << 8) | ((uint32_t)raw[b0 + 4 * k + 2] << 16) | ((uint32_t)raw[b0 + 4 * k + 3] << 24);
++    } else if (c2) {
++        #pragma unroll
++        for (int k = 0; k < N / 4; ++k) {
++            const uint32_t c = c2[(b0 >> 2) + k];
++            o[k] = ((c | (c << 6) | (c << 12) | (c << 18)) & 0x03030303u) + base * 0x01010101u;
++        }
++    }
++    #pragma unroll
++    for (int k = 0; k < N / 4; ++k) reinterpret_cast<uint32_t*>(dst)[k] = o[k];
++}
+ 
+ __device__ __constant__ float kE2M1[16] = {0.f, 0.5f, 1.f, 1.5f, 2.f, 3.f, 4.f, 6.f,
+                                            -0.f, -0.5f, -1.f, -1.5f, -2.f, -3.f, -4.f, -6.f};
+@@ -109,12 +240,11 @@
+ // element (row, col) of a [rows, cols] matrix in `code` (base = start of the matrix bytes)
+ __device__ __forceinline__ float mat_dec(int code, const uint8_t* base, int rows, int cols, int row, int col,
+                                          const uint8_t* e8p) {
+-    if (code == DC_MX) {
+-        const uint8_t* w = base;
+-        const uint8_t* s = base + (size_t)rows * (cols >> 1);
+-        const uint8_t byte = w[(size_t)row * (cols >> 1) + (col >> 1)];
+-        const int nib = (col & 1) ? (byte >> 4) : (byte & 15);
+-        const int e = s[(size_t)row * (cols >> 5) + (col >> 5)];
++    if (is_mx(code)) {
++        uint32_t n8;
++        int e;
++        mx_load(code, base, rows, cols, row, col >> 5, (col >> 3) & 3, n8, e);
++        const int nib = (n8 >> (4 * (col & 7))) & 15;
+         return kE2M1[nib] * ue8m0_f(e);
+     }
+     const size_t el = (size_t)row * (size_t)cols + (size_t)col;
+@@ -131,11 +261,11 @@
+     const float4 xb = *reinterpret_cast<const float4*>(xs + lane * 8 + 4);
+     const float xv[8] = {xa.x, xa.y, xa.z, xa.w, xb.x, xb.y, xb.z, xb.w};
+     float acc = 0.f;
+-    if (code == DC_MX) {
+-        const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
+-        const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
+-        const uint32_t nb = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
+-        const float m = ue8m0_f((int)sc[lane >> 2]);
++    if (is_mx(code)) {
++        uint32_t nb;
++        int e;
++        mx_load(code, base, rows, K, row, sbi * 8 + (lane >> 2), lane & 3, nb, e);
++        const float m = ue8m0_f(e);
+         #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             const uint32_t byte = (nb >> (8 * j)) & 0xFFu;
+@@ -181,11 +311,10 @@
+ };
+ // phase 1: header + payload (independent global loads)
+ __device__ __forceinline__ void sb_load1(int code, const uint8_t* base, int rows, int K, int row, int sbi, int lane, SbRaw& r) {
+-    if (code == DC_MX) {
+-        const uint8_t* p0 = base + (size_t)row * (K >> 1) + (size_t)sbi * 128;
+-        const uint8_t* sc = base + (size_t)rows * (K >> 1) + (size_t)row * (K >> 5) + (size_t)sbi * 8;
+-        r.a = *reinterpret_cast<const uint32_t*>(p0 + lane * 4);
+-        r.eff = ue8m0_f((int)sc[lane >> 2]);
++    if (is_mx(code)) {
++        int e;
++        mx_load(code, base, rows, K, row, sbi * 8 + (lane >> 2), lane & 3, r.a, e);
++        r.eff = ue8m0_f(e);
+         return;
+     }
+     const uint8_t* sb = base + ((size_t)row * (K >> 8) + (size_t)sbi) * (size_t)sb_bytes(code);
+@@ -193,6 +322,11 @@
+     r.a = *reinterpret_cast<const uint16_t*>(sb + 6 + 2 * lane);
+     r.b = (code == DC_S3) ? (uint32_t)sb[70 + lane] : 0u;
+ }
++__device__ __forceinline__ void sb_load1_s(const MxMat& M, int K, int srow, int sbi, int lane, SbRaw& r) {
++    int e;
++    mx_load_s(M, K, srow, sbi * 8 + (lane >> 2), lane & 3, r.a, e);
++    r.eff = ue8m0_f(e);
++}
+ // phase 2: dependent gather (E8P magnitude table)
+ __device__ __forceinline__ void sb_load2(int code, SbRaw& r, const uint8_t* e8p) {
+     if (code == DC_E8P) {
+@@ -209,7 +343,7 @@
+ }
+ __device__ __forceinline__ float sb_dot_x(int code, const SbRaw& r, const float (&xv)[8]) {
+     float acc = 0.f;
+-    if (code == DC_MX) {
++    if (is_mx(code)) {
+         #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             const uint32_t byte = (r.a >> (8 * j)) & 0xFFu;
+@@ -257,7 +391,7 @@
+         const int dp = __dp4a((int)w1, xq1, __dp4a((int)w0, xq0, 0));
+         return (float)dp * (r.eff * xs);
+     }
+-    if (code == DC_MX) {
++    if (is_mx(code)) {
+         const int dp = __dp4a((int)e2m1x2_4(r.a >> 16), xq1, __dp4a((int)e2m1x2_4(r.a & 0xFFFFu), xq0, 0));
+         return (float)dp * (0.5f * r.eff * xs);
+     }
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp	2026-12-25 16:17:28.550613929 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp	2026-12-28 22:51:57.960534625 +0000
+@@ -96,9 +96,14 @@
+     for (int i = 0; i < nrows; ++i) {
+         const int r = r0 + i;
+         float acc = 0.f;
+-        if (code == DC_MX) {
++        if (code == DC_MX || cpu_sq(code)) {
+             const uint8_t* w = base + (size_t)r * (size_t)(K >> 1);
+             const uint8_t* s = base + (size_t)rows * (size_t)(K >> 1) + (size_t)r * (size_t)(K >> 5);
++            uint8_t sx[256];
++            if (cpu_sq(code)) {
++                sq_expand(code, base + (size_t)rows * (size_t)(K >> 1), rows, K, r, 1, sx);
++                s = sx;
++            }
+             for (int b = 0; b < (K >> 5); ++b) {
+                 float blk = 0.f;
+                 for (int j = 0; j < 16; ++j) {
+@@ -283,7 +288,22 @@
+         const int pmode = 1 | ((j0.flags & 2) ? 2 : 0);
+         for (int bb = b; bb < b + nb; ++bb) {
+             alignas(64) float h[UMAX][P1_BLK];
+-            if (M == 1) {
++            if (j0.c1 == DC_MXD || j0.c1 == DC_MXD3) {
++                const int ic = j0.c1 == DC_MXD3 ? DC_MXS3 : DC_MXS;
++                const MxdView v = mxd_view(j0.slab);
++                const int r0 = bb * P1_BLK, s0 = mxd_rank(v, r0);
++                int n = 0;
++                for (int i = 0; i < P1_BLK; ++i) n += mxd_live(v, r0 + i);
++                alignas(64) float t[UMAX][P1_BLK];
++                if (n > 0) {
++                    float* o[UMAX];
++                    for (int m = 0; m < M; ++m) o[m] = t[m];
++                    if (M == 1) dot(T, ic, v.m, v.nl, W1_COLS, s0, n, xs[0], t[0]);
++                    else dotm(T, ic, v.m, v.nl, W1_COLS, s0, n, xs, M, o);
++                }
++                for (int m = 0; m < M; ++m)
++                    for (int i = 0, k = 0; i < P1_BLK; ++i) h[m][i] = mxd_live(v, r0 + i) ? t[m][k++] : 0.f;
++            } else if (M == 1) {
+                 const int j = mj[0];
+                 if (use_q && !is_gguf_iq_code(j0.c1)) qdot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], q1.at((size_t)q1idx[(size_t)j] * W1_COLS), h[0]);
+                 else dot(T, j0.c1, j0.slab, W1_ROWS, W1_COLS, bb * P1_BLK, P1_BLK, xs[0], h[0]);
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp	2026-12-25 16:17:28.638613914 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp	2026-12-28 22:51:57.978534641 +0000
+@@ -8,6 +8,7 @@
+ #include "ncx_cpu_expert_impl.hpp"
+ 
+ #include <immintrin.h>
++#include <vector>
+ 
+ namespace ncx::cpux {
+ 
+@@ -115,7 +116,7 @@
+     const uint8_t* sr[R];
+     for (int r = 0; r < R; ++r) {
+         wr[r] = base + (size_t)(r0 + r) * rb;
+-        sr[r] = scb + (size_t)(r0 + r) * sb;
++        sr[r] = scb + (size_t)r * sb;
+     }
+     for (int b = 0; b < nb; ++b) {
+         const uint8_t m = nz4[b];
+@@ -131,10 +132,16 @@
+ 
+ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                    float* out) {
+-    if (code == DC_MX && (K & 63) == 0 && K <= 8192) {
++    if ((code == DC_MX || cpu_sq(code)) && (K & 63) == 0 && K <= 8192) {
+         const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
+         const int nb = K >> 5;
+-        const uint8_t* scb = base + (size_t)rows * rb;
++        const uint8_t* scb = base + (size_t)rows * rb + (size_t)r0 * sb;
++        thread_local std::vector<uint8_t> sx;
++        if (cpu_sq(code)) {
++            sx.resize((size_t)nrows * sb);
++            sq_expand(code, base + (size_t)rows * rb, rows, K, r0, nrows, sx.data());
++            scb = sx.data();
++        }
+         // Precompute 4-bit quarter-nonzero mask per 32-element MXFP4 block (exploits 85.6% ReLU^2 sparsity in W2 with zero extra RAM).
+         uint8_t nz4[256];
+         const __m256 z = _mm256_setzero_ps();
+@@ -148,8 +155,8 @@
+             nz4[b] = m;
+         }
+         int i = 0;
+-        for (; i + 2 <= nrows; i += 2) rows_mx_r<2>(T, base, scb, rb, sb, r0 + i, nb, x, nz4, out + i);
+-        if (i < nrows) rows_mx_r<1>(T, base, scb, rb, sb, r0 + i, nb, x, nz4, out + i);
++        for (; i + 2 <= nrows; i += 2) rows_mx_r<2>(T, base, scb + (size_t)i * sb, rb, sb, r0 + i, nb, x, nz4, out + i);
++        if (i < nrows) rows_mx_r<1>(T, base, scb + (size_t)i * sb, rb, sb, r0 + i, nb, x, nz4, out + i);
+         return;
+     }
+     if ((code == DC_E8P || code == DC_S3) && (K & 255) == 0) {
+@@ -293,15 +300,14 @@
+ }
+ 
+ template <int M>
+-void rows_mx_m(const Tables& T, const uint8_t* base, int rows, int K, int b0, int b1, int r0, int nrows, const float* const* xs, float* const* outs) {
++void rows_mx_m(const Tables& T, const uint8_t* base, int K, int b0, int b1, int r0, int nrows, const uint8_t* srow, const float* const* xs, float* const* outs) {
+     const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12);
+     const __m128i m0f = _mm_set1_epi8(0x0F);
+     const size_t rb = (size_t)(K >> 1), sbn = (size_t)(K >> 5);
+-    const uint8_t* scb = base + (size_t)rows * rb;
+     for (int i = 0; i < nrows; ++i) {
+         const int r = r0 + i;
+         const uint8_t* wr = base + (size_t)r * rb;
+-        const uint8_t* sc = scb + (size_t)r * sbn;
++        const uint8_t* sc = srow + (size_t)i * sbn;
+         __m256 acc[M];
+         for (int m = 0; m < M; ++m) acc[m] = _mm256_setzero_ps();
+         for (int b = b0; b < b1; ++b) {
+@@ -329,13 +335,19 @@
+ template <int M>
+ void rows_m_dispatch(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* const* xs,
+                      float* const* outs) {
+-    if (code == DC_MX) {
++    if (code == DC_MX || cpu_sq(code)) {
+         const int cb = 8 * (6144 / (256 * M) > 0 ? 6144 / (256 * M) : 1), nb = K >> 5;
++        uint8_t sx[16 * 256];
+         for (int rr = 0; rr < nrows; rr += 16) {  // 16-row blocks stay in L1/L2 across the K-chunks
+             float* o2[M];
+             for (int m = 0; m < M; ++m) o2[m] = outs[m] + rr;
+             const int nr = nrows - rr < 16 ? nrows - rr : 16;
+-            for (int b0 = 0; b0 < nb; b0 += cb) rows_mx_m<M>(T, base, rows, K, b0, b0 + cb < nb ? b0 + cb : nb, r0 + rr, nr, xs, o2);
++            const uint8_t* srow = base + (size_t)rows * (size_t)(K >> 1) + (size_t)(r0 + rr) * (size_t)nb;
++            if (cpu_sq(code)) {
++                sq_expand(code, base + (size_t)rows * (size_t)(K >> 1), rows, K, r0 + rr, nr, sx);
++                srow = sx;
++            }
++            for (int b0 = 0; b0 < nb; b0 += cb) rows_mx_m<M>(T, base, K, b0, b0 + cb < nb ? b0 + cb : nb, r0 + rr, nr, srow, xs, o2);
+         }
+         return;
+     }
+@@ -362,7 +374,7 @@
+         rows_dot_iq_m_avx2(code, base, K, r0, nrows, xs, M, outs);
+         return;
+     }
+-    const bool ok = (code == DC_MX && (K & 63) == 0) || ((code == DC_E8P || code == DC_S3) && (K & 255) == 0);
++    const bool ok = ((code == DC_MX || cpu_sq(code)) && (K & 63) == 0) || ((code == DC_E8P || code == DC_S3) && (K & 255) == 0);
+     if (!ok) {
+         for (int m = 0; m < M; ++m) rows_dot_avx2(T, code, base, rows, K, r0, nrows, xs[m], outs[m]);
+         return;
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp	2026-12-25 16:17:28.688613905 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp	2026-12-28 22:51:57.997534657 +0000
+@@ -2,10 +2,30 @@
+ #pragma once
+ #include <cstdint>
+ #include <cstring>
++#include "ncx_mxsq.hpp"
+ 
+ namespace ncx::cpux {
+ 
+-enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9 };
++enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9, DC_MXS = 10, DC_MXD = 12, DC_MXS3 = 13, DC_MXD3 = 14 };
++inline bool cpu_sq(int code) { return code == DC_MXS || code == DC_MXS3; }
++inline void sq_expand(int code, const uint8_t* sq, int R, int K, int r0, int n, uint8_t* out) {
++    if (code == DC_MXS3) mxs3_expand_rows(sq, R, K, r0, n, out);
++    else mxsq_expand_rows(sq, R, K, r0, n, out);
++}
++
++struct MxdView {
++    const uint64_t* bm;
++    const uint16_t* pf;
++    const uint8_t* m;
++    int nl;
++};
++inline MxdView mxd_view(const uint8_t* base) {
++    MxdView v{reinterpret_cast<const uint64_t*>(base), reinterpret_cast<const uint16_t*>(base + 512), base + MXD_MAP, 0};
++    v.nl = (int)v.pf[63] + __builtin_popcountll(v.bm[63]);
++    return v;
++}
++inline bool mxd_live(const MxdView& v, int r) { return (v.bm[r >> 6] >> (r & 63)) & 1ull; }
++inline int mxd_rank(const MxdView& v, int r) { return (int)v.pf[r >> 6] + __builtin_popcountll(v.bm[r >> 6] & ((1ull << (r & 63)) - 1ull)); }
+ 
+ inline int sb_bytes(int code) {
+     switch (code) {
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_expert_grouped.inc strata-v100-62/engine/src/nemochonk/ncx/ncx_expert_grouped.inc
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_expert_grouped.inc	2026-12-25 15:02:08.992186591 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_expert_grouped.inc	2026-12-28 22:51:58.019534676 +0000
+@@ -58,7 +58,7 @@
+ #endif  // !STRATA_USE_HIP
+ // the 8 weights of one chunk (lane's share of a superblock), scaled
+ __device__ __forceinline__ void sb_decode8(int code, const SbRaw& r, float (&w)[8]) {
+-    if (code == DC_MX) {
++    if (is_mx(code)) {
+         #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             const uint32_t byte = (r.a >> (8 * j)) & 0xFFu;
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_main.cu strata-v100-62/engine/src/nemochonk/ncx/ncx_main.cu
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_main.cu	2026-12-26 23:52:06.218605535 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_main.cu	2026-12-28 22:51:58.269676003 +0000
+@@ -1501,7 +1501,7 @@
+         p.budget = budget;
+         const double fixed = p.ctx_gib + p.trunk + p.state + p.scratch + vision_gib_plan + mtp_gib_plan;
+         const double avail = budget - fixed - acfg.reserve_gib;
+-        if (e_total / GIB + 0.0625 <= avail) { p.full = true; p.experts = e_total / GIB; }
++        if (e_total / GIB + 0.0625 <= avail && !pack.mx_squeezed) { p.full = true; p.experts = e_total / GIB; }
+         else {
+             p.full = false;
+             uint32_t mx = 0;
+@@ -1692,6 +1692,18 @@
+             std::fprintf(stderr, "[ncx] KV cache: %s\n", elastic_kv ? "elastic (hipMemAddressReserve + 2 MiB chunks mapped as the context grows)" : "plain allocation");
+         }
+ #endif
++        if (const char* sqe = std::getenv("NCX_MXSQ"); sqe && std::atoi(sqe) != 0 && !pack.is_gguf) {
++            const char* ci8 = std::getenv("NCX_CPU_INT8");
++            const int m = std::atoi(sqe);
++            const int mode = (m == 3 || m == 4 || m == 5) ? m : 1;  // 1 scale squeeze, 3 + dead neurons dropped, 4 squeeze v3, 5 v3 + dead
++            if (arch.cls != ncx::ArchClass::VOLTA || acfg.grouped_dp4a || acfg.bw_experts || __builtin_cpu_supports("avx512f") ||
++                (ci8 && std::atoi(ci8) != 0)) {
++                std::fprintf(stderr, "[ncx] NCX_MXSQ ignored: needs a Volta GPU on the FP16 grouped path and float AVX2 CPU experts\n");
++            } else if (!pack.squeeze_mx(8, mode, err)) {
++                std::fprintf(stderr, "[ncx] NCX_MXSQ: %s\n", err.c_str());
++                return false;
++            }
++        }
+         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
+         Plan p = plan(plan_base_gib, vram_cap_gib);
+         // Safe bounded long-context adaptation (128K/256K/512K/1M on 12-32 GB cards): if plain KV + scratch would starve the expert pool,
+@@ -2219,7 +2231,7 @@
+     uint32_t max_slab = 0;
+     for (auto& x : pack.experts) max_slab = std::max(max_slab, x.bytes);
+     tier.slot_bytes = max_slab;
+-    tier.full = !peer && (n4 + (64ull << 20) <= avail);
++    tier.full = !peer && !pack.mx_squeezed && (n4 + (64ull << 20) <= avail);
+     // the table of every slab
+     std::vector<ncx::ExpDesc> tab(total_experts);
+     auto fix_flags = [&](const ncx::Expert& x) {
+@@ -2227,8 +2239,8 @@
+         // checkpoint experts (stage3_qat_summary.mxfp4_slabs_bit_exact_untouched) and the pack's Python reference
+         // never applies FWHT to them: only the S*_K / S2_E8P sides are rotated.
+         uint16_t fl = x.flags;
+-        if (x.c1 == ncx::C_MXFP4) fl &= (uint16_t)~1u;
+-        if (x.c2 == ncx::C_MXFP4) fl &= (uint16_t)~2u;
++        if (x.c1 >= ncx::C_MXFP4 && x.c1 <= ncx::C_MXFP4_SQD3) fl &= (uint16_t)~1u;
++        if (x.c2 >= ncx::C_MXFP4 && x.c2 <= ncx::C_MXFP4_SQD3) fl &= (uint16_t)~2u;
+         return fl;
+     };
+     for (size_t i = 0; i < total_experts; ++i) {
+@@ -3165,6 +3177,12 @@
+                      pool_bytes / 1073741824.0, tier.nhot, tier.nscratch, pool_elastic ? ", elastic VMM" : "", tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0);
+         return;
+     }
++    if (pack.mx_squeezed)
++        for (size_t g = 0; g < total_experts; ++g)
++            if ((tier.pin_off.empty() || tier.pin_off[g] < 0) && (tier.pageable_off.empty() || tier.pageable_off[g] < 0)) {
++                std::fprintf(stderr, "[ncx] NCX_MXSQ needs every expert in pinned or pageable RAM (expert %zu would be read from the pack)\n", g);
++                std::exit(8);
++            }
+     std::fprintf(stderr, "[ncx] experts: POOL %d exact-size hot slots + %d scratch x %.2f MiB (%.2f GiB VRAM%s), pinned RAM %.2f GiB, pageable RAM %.2f GiB, seeded %d hot experts in %.1fs\n", tier.nhot, tier.nscratch,
+                  tier.slot_bytes / 1048576.0, pool_bytes / 1073741824.0, pool_elastic ? ", elastic VMM" : "", tier.pin_bytes / 1073741824.0, tier.pageable_bytes / 1073741824.0, std::min(hot_slots, (int)order.size()),
+                  now_s() - t0);
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_mxsq.hpp strata-v100-62/engine/src/nemochonk/ncx/ncx_mxsq.hpp
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_mxsq.hpp	1970-01-01 00:00:00.000000000 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_mxsq.hpp	2026-12-28 22:51:58.038534693 +0000
+@@ -0,0 +1,287 @@
++// ncx_mxsq.hpp - C_MXFP4_SQ scales after the nibbles: u16/row (bit15 ? wide-row index : base exp), 2-bit codes (K/128 B/row), wide rows (K/32 B), pad 64
++#pragma once
++#include <cstddef>
++#include <cstdint>
++#include <cstring>
++#include <vector>
++#if defined(__CUDACC__) || defined(__HIPCC__)
++#define NCX_MXSQ_FN __host__ __device__ __forceinline__
++#else
++#define NCX_MXSQ_FN inline
++#endif
++
++namespace ncx {
++
++NCX_MXSQ_FN uint32_t mxsq_scale_bytes(uint32_t rows, uint32_t K, uint32_t nwide) {
++    return (2u * rows + rows * (K >> 7) + nwide * (K >> 5) + 63u) & ~63u;
++}
++
++NCX_MXSQ_FN int mxsq_exp(const uint8_t* sq, int rows, int K, int row, int b) {
++#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
++    const uint32_t h = *reinterpret_cast<const uint16_t*>(sq + 2 * row);
++#else
++    const uint32_t h = (uint32_t)sq[2 * row] | ((uint32_t)sq[2 * row + 1] << 8);
++#endif
++    const uint8_t* codes = sq + 2 * (size_t)rows;
++    const uint32_t c = codes[(size_t)row * (size_t)(K >> 7) + (size_t)(b >> 2)];
++    const int e = (int)(h & 0xFFu) + (int)((c >> (2 * (b & 3))) & 3u);
++    if (h & 0x8000u) return codes[(size_t)rows * (size_t)(K >> 7) + (size_t)(h & 0x7FFFu) * (size_t)(K >> 5) + (size_t)b];
++    return e;
++}
++
++struct MxsqLut {
++    uint32_t v[256];
++    constexpr MxsqLut() : v() {
++        for (int i = 0; i < 256; ++i) v[i] = (uint32_t)(i & 3) | ((uint32_t)((i >> 2) & 3) << 8) | ((uint32_t)((i >> 4) & 3) << 16) | ((uint32_t)((i >> 6) & 3) << 24);
++    }
++};
++inline constexpr MxsqLut kMxsqLut{};
++
++inline void mxsq_expand_rows(const uint8_t* sq, int rows, int K, int r0, int n, uint8_t* out) {
++    const int nb = K >> 5, cb = K >> 7;
++    const uint8_t* codes = sq + 2 * (size_t)rows;
++    for (int i = 0; i < n; ++i) {
++        const int r = r0 + i;
++        const uint32_t h = (uint32_t)sq[2 * r] | ((uint32_t)sq[2 * r + 1] << 8);
++        uint8_t* o = out + (size_t)i * (size_t)nb;
++        if (h & 0x8000u) {
++            std::memcpy(o, codes + (size_t)rows * (size_t)cb + (size_t)(h & 0x7FFFu) * (size_t)nb, (size_t)nb);
++            continue;
++        }
++        const uint32_t bb = (h & 0xFFu) * 0x01010101u;
++        const uint8_t* c = codes + (size_t)r * (size_t)cb;
++        for (int k = 0; k < cb; ++k) {
++            const uint32_t v = kMxsqLut.v[c[k]] + bb;
++            std::memcpy(o + 4 * k, &v, 4);
++        }
++    }
++}
++
++inline bool mxsq_row_wide(const uint8_t* p, int nb, uint8_t* base) {
++    uint8_t mn = p[0], mx = p[0];
++    for (int b = 1; b < nb; ++b) {
++        mn = p[b] < mn ? p[b] : mn;
++        mx = p[b] > mx ? p[b] : mx;
++    }
++    *base = mn;
++    return mx - mn > 3;
++}
++
++inline uint32_t mxsq_count_wide(const uint8_t* s, int rows, int K) {
++    const int nb = K >> 5;
++    uint32_t w = 0;
++    uint8_t mn;
++    for (int r = 0; r < rows; ++r) w += mxsq_row_wide(s + (size_t)r * (size_t)nb, nb, &mn) ? 1u : 0u;
++    return w;
++}
++
++inline uint32_t mxsq_pack(const uint8_t* s, int rows, int K, uint8_t* dst) {
++    const int nb = K >> 5, cb = K >> 7;
++    uint8_t* codes = dst + 2 * (size_t)rows;
++    uint8_t* wide = codes + (size_t)rows * (size_t)cb;
++    std::memset(codes, 0, (size_t)rows * (size_t)cb);
++    uint32_t nw = 0;
++    for (int r = 0; r < rows; ++r) {
++        const uint8_t* p = s + (size_t)r * (size_t)nb;
++        uint8_t mn;
++        uint32_t h;
++        if (mxsq_row_wide(p, nb, &mn)) {
++            std::memcpy(wide + (size_t)nw * (size_t)nb, p, (size_t)nb);
++            h = 0x8000u | nw++;
++        } else {
++            h = mn;
++            uint8_t* c = codes + (size_t)r * (size_t)cb;
++            for (int b = 0; b < nb; ++b) c[b >> 2] |= (uint8_t)((p[b] - mn) << (2 * (b & 3)));
++        }
++        dst[2 * r] = (uint8_t)h;
++        dst[2 * r + 1] = (uint8_t)(h >> 8);
++    }
++    const size_t used = 2 * (size_t)rows + (size_t)rows * (size_t)cb + (size_t)nw * (size_t)nb;
++    std::memset(dst + used, 0, mxsq_scale_bytes((uint32_t)rows, (uint32_t)K, nw) - used);
++    return nw;
++}
++
++// C_MXFP4_SQ3 scales: [B u8][n2 u16][pad][hdr u8/row: mode<<6 | base-B][T1: K/256 B/row, 1-bit codes or u16 index][T2: 2-bit rows][T3: raw rows][pad 64]
++NCX_MXSQ_FN uint32_t mxs3_bytes(uint32_t R, uint32_t K, uint32_t n2, uint32_t n3) {
++    return (4u + R + R * (K >> 8) + n2 * (K >> 7) + n3 * (K >> 5) + 63u) & ~63u;
++}
++
++NCX_MXSQ_FN int mxs3_exp(const uint8_t* sq, int R, int K, int row, int blk) {
++    const uint8_t* t1 = sq + 4 + R;
++    const uint32_t h = sq[4 + row];
++    const uint8_t* slot = t1 + (size_t)row * (size_t)(K >> 8);
++    if ((h >> 6) == 0) return (int)sq[0] + (int)(h & 63u) + ((slot[blk >> 3] >> (blk & 7)) & 1);
++    const uint32_t idx = (uint32_t)slot[0] | ((uint32_t)slot[1] << 8);
++    const uint8_t* t2 = t1 + (size_t)R * (size_t)(K >> 8);
++    if ((h >> 6) == 1) return (int)sq[0] + (int)(h & 63u) + ((t2[(size_t)idx * (size_t)(K >> 7) + (size_t)(blk >> 2)] >> (2 * (blk & 3))) & 3);
++    const uint32_t n2 = (uint32_t)sq[1] | ((uint32_t)sq[2] << 8);
++    return t2[(size_t)n2 * (size_t)(K >> 7) + (size_t)idx * (size_t)(K >> 5) + (size_t)blk];
++}
++
++inline bool mxs3_plan(const uint8_t* s, int R, int K, uint32_t* n2, uint32_t* n3) {
++    const int nb = K >> 5;
++    int B = 255;
++    for (size_t i = 0; i < (size_t)R * nb; ++i) B = s[i] < B ? s[i] : B;
++    *n2 = *n3 = 0;
++    for (int r = 0; r < R; ++r) {
++        uint8_t mn;
++        const uint8_t* p = s + (size_t)r * nb;
++        if (mxsq_row_wide(p, nb, &mn)) { ++*n3; continue; }
++        if (mn - B > 63) return false;
++        uint8_t mx = p[0];
++        for (int b = 1; b < nb; ++b) mx = p[b] > mx ? p[b] : mx;
++        if (mx - mn > 1) ++*n2;
++    }
++    return *n2 < 65536 && *n3 < 65536;
++}
++
++inline uint32_t mxs3_pack(const uint8_t* s, int R, int K, uint8_t* dst) {
++    const int nb = K >> 5, c1 = K >> 8, c2 = K >> 7;
++    uint32_t n2, n3;
++    mxs3_plan(s, R, K, &n2, &n3);
++    const uint32_t total = mxs3_bytes((uint32_t)R, (uint32_t)K, n2, n3);
++    std::memset(dst, 0, total);
++    int B = 255;
++    for (size_t i = 0; i < (size_t)R * nb; ++i) B = s[i] < B ? s[i] : B;
++    dst[0] = (uint8_t)B;
++    dst[1] = (uint8_t)n2;
++    dst[2] = (uint8_t)(n2 >> 8);
++    uint8_t* t1 = dst + 4 + R;
++    uint8_t* t2 = t1 + (size_t)R * c1;
++    uint8_t* t3 = t2 + (size_t)n2 * c2;
++    uint32_t i2 = 0, i3 = 0;
++    for (int r = 0; r < R; ++r) {
++        const uint8_t* p = s + (size_t)r * nb;
++        uint8_t* slot = t1 + (size_t)r * c1;
++        uint8_t mn;
++        if (mxsq_row_wide(p, nb, &mn)) {
++            dst[4 + r] = 2u << 6;
++            slot[0] = (uint8_t)i3;
++            slot[1] = (uint8_t)(i3 >> 8);
++            std::memcpy(t3 + (size_t)i3++ * nb, p, (size_t)nb);
++            continue;
++        }
++        uint8_t mx = p[0];
++        for (int b = 1; b < nb; ++b) mx = p[b] > mx ? p[b] : mx;
++        if (mx - mn <= 1) {
++            dst[4 + r] = (uint8_t)(mn - B);
++            for (int b = 0; b < nb; ++b) slot[b >> 3] |= (uint8_t)((p[b] - mn) << (b & 7));
++        } else {
++            dst[4 + r] = (uint8_t)((1u << 6) | (uint32_t)(mn - B));
++            slot[0] = (uint8_t)i2;
++            slot[1] = (uint8_t)(i2 >> 8);
++            uint8_t* c = t2 + (size_t)i2++ * c2;
++            for (int b = 0; b < nb; ++b) c[b >> 2] |= (uint8_t)((p[b] - mn) << (2 * (b & 3)));
++        }
++    }
++    return total;
++}
++
++struct MxsqLut8 {
++    uint64_t v[256];
++    constexpr MxsqLut8() : v() {
++        for (int i = 0; i < 256; ++i)
++            for (int k = 0; k < 8; ++k) v[i] |= (uint64_t)((i >> k) & 1) << (8 * k);
++    }
++};
++inline constexpr MxsqLut8 kMxsqLut8{};
++
++inline void mxs3_expand_rows(const uint8_t* sq, int R, int K, int r0, int n, uint8_t* out) {
++    const int nb = K >> 5, c1 = K >> 8, c2 = K >> 7;
++    const uint8_t* t1 = sq + 4 + R;
++    const uint8_t* t2 = t1 + (size_t)R * c1;
++    const uint8_t* t3 = t2 + (size_t)((uint32_t)sq[1] | ((uint32_t)sq[2] << 8)) * c2;
++    for (int i = 0; i < n; ++i) {
++        const int r = r0 + i;
++        const uint32_t h = sq[4 + r];
++        const uint32_t base = (uint32_t)sq[0] + (h & 63u);
++        const uint8_t* slot = t1 + (size_t)r * c1;
++        uint8_t* o = out + (size_t)i * nb;
++        if ((h >> 6) == 0) {
++            const uint64_t bb = (uint64_t)base * 0x0101010101010101ull;
++            for (int k = 0; k < c1; ++k) {
++                const uint64_t v = kMxsqLut8.v[slot[k]] + bb;
++                std::memcpy(o + 8 * k, &v, 8);
++            }
++            continue;
++        }
++        const uint32_t idx = (uint32_t)slot[0] | ((uint32_t)slot[1] << 8);
++        if ((h >> 6) == 1) {
++            const uint8_t* c = t2 + (size_t)idx * c2;
++            const uint32_t bb = base * 0x01010101u;
++            for (int k = 0; k < c2; ++k) {
++                const uint32_t v = kMxsqLut.v[c[k]] + bb;
++                std::memcpy(o + 4 * k, &v, 4);
++            }
++        } else {
++            std::memcpy(o, t3 + (size_t)idx * nb, (size_t)nb);
++        }
++    }
++}
++
++// C_MXFP4_SQD (w1 only): u64 live bitmap[64] + u16 live-before prefix[64] (640 B), live rows' nibbles, C_MXFP4_SQ scales of the live rows
++constexpr uint32_t MXD_MAP = 640;
++
++inline int mxd_live_map(const uint8_t* w2nib, uint64_t* bm) {
++    uint8_t live[4096] = {};
++    for (int r = 0; r < 768; ++r) {
++        const uint8_t* p = w2nib + (size_t)r * 2048;
++        for (int c = 0; c < 2048; ++c) {
++            live[2 * c] |= (uint8_t)(p[c] & 7u);
++            live[2 * c + 1] |= (uint8_t)((p[c] >> 4) & 7u);
++        }
++    }
++    int n = 0;
++    for (int w = 0; w < 64; ++w) {
++        uint64_t b = 0;
++        for (int k = 0; k < 64; ++k)
++            if (live[w * 64 + k]) b |= 1ull << k;
++        bm[w] = b;
++        n += __builtin_popcountll(b);
++    }
++    return n;
++}
++
++inline uint32_t mxd_count_wide(const uint8_t* w1, const uint64_t* bm) {
++    uint32_t nw = 0;
++    uint8_t mn;
++    for (int r = 0; r < 4096; ++r)
++        if ((bm[r >> 6] >> (r & 63)) & 1ull) nw += mxsq_row_wide(w1 + 4096u * 384u + (size_t)r * 24, 24, &mn) ? 1u : 0u;
++    return nw;
++}
++
++inline uint32_t mxd_w1_bytes(int nlive, uint32_t nwide) { return MXD_MAP + (uint32_t)nlive * 384u + mxsq_scale_bytes((uint32_t)nlive, 768, nwide); }
++
++inline int mxd_gather_scales(const uint8_t* w1, const uint64_t* bm, std::vector<uint8_t>& sc) {
++    int n = 0;
++    for (int w = 0; w < 64; ++w) n += __builtin_popcountll(bm[w]);
++    sc.resize((size_t)n * 24);
++    int s = 0;
++    for (int r = 0; r < 4096; ++r)
++        if ((bm[r >> 6] >> (r & 63)) & 1ull) std::memcpy(sc.data() + (size_t)s++ * 24, w1 + 4096u * 384u + (size_t)r * 24, 24);
++    return n;
++}
++
++inline uint32_t mxd_pack_w1(const uint8_t* w1, const uint64_t* bm, uint8_t* dst, bool v3 = false) {
++    uint16_t pf[64];
++    int n = 0;
++    for (int w = 0; w < 64; ++w) {
++        pf[w] = (uint16_t)n;
++        n += __builtin_popcountll(bm[w]);
++    }
++    std::memcpy(dst, bm, 512);
++    std::memcpy(dst + 512, pf, 128);
++    std::vector<uint8_t> sc((size_t)n * 24);
++    int s = 0;
++    for (int r = 0; r < 4096; ++r)
++        if ((bm[r >> 6] >> (r & 63)) & 1ull) {
++            std::memcpy(dst + MXD_MAP + (size_t)s * 384, w1 + (size_t)r * 384, 384);
++            std::memcpy(sc.data() + (size_t)s * 24, w1 + 4096u * 384u + (size_t)r * 24, 24);
++            ++s;
++        }
++    if (v3) return MXD_MAP + (uint32_t)n * 384u + mxs3_pack(sc.data(), n, 768, dst + MXD_MAP + (size_t)n * 384);
++    const uint32_t nw = mxsq_pack(sc.data(), n, 768, dst + MXD_MAP + (size_t)n * 384);
++    return mxd_w1_bytes(n, nw);
++}
++
++}  // namespace ncx
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh strata-v100-62/engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh	2026-12-25 15:02:09.637473066 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh	2026-12-28 22:51:58.063534714 +0000
+@@ -136,19 +136,48 @@
+     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+     wmma::fill_fragment(acc[0], 0.f);
+     wmma::fill_fragment(acc[1], 0.f);
++    // MXFP4 (any scale layout): rr[i].a = weight word, rr[i].b = compact row; the exponents of a tile (64 rows x 4 blocks) are decoded once into s_e
++    __shared__ __align__(16) uint8_t s_e[512];
++    const int code = d.c1;
++    const bool mx = is_mx(code);
++    MxMat M{};
++    const uint8_t* esrc = nullptr;
++    uint32_t edsc = 0;
+     SbRaw rr[8];
+-    #pragma unroll
+-    for (int i = 0; i < 8; ++i) sb_load1(d.c1, d.base, ROWS, COLS, rowblk + rb + 8 * i, 0, uu, rr[i]);
++    if (mx) {
++        M = mx_mat(code, d.base, ROWS, COLS);
++        mx_row_e(M, COLS, mx_srow(code, d.base, rowblk + (tid >> 1)), esrc, edsc);
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int s = mx_srow(code, d.base, rowblk + rb + 8 * i);
++            rr[i].b = (uint32_t)s;
++            rr[i].a = s < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)s * (COLS / 2) + uu * 4);
++        }
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) s_e[2 * tid + j] = (uint8_t)mx_e_val(mx_e_byte(esrc, edsc, 2 * (tid & 1) + j), edsc, 2 * (tid & 1) + j);
++    } else {
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) sb_load1(code, d.base, ROWS, COLS, rowblk + rb + 8 * i, 0, uu, rr[i]);
++    }
+     #pragma unroll 1
+     for (int kt = 0; kt < COLS / 128; ++kt) {
+-        #pragma unroll
+-        for (int i = 0; i < 8; ++i) sb_load2(d.c1, rr[i], e8p);
++        const int bn = 4 * (kt + 1) + 2 * (tid & 1);
++        uint32_t eb0 = 0, eb1 = 0;
++        if (mx) {
++            if (kt + 1 < COLS / 128) {
++                eb0 = mx_e_byte(esrc, edsc, bn);
++                eb1 = mx_e_byte(esrc, edsc, bn + 1);
++            }
++        } else {
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) sb_load2(code, rr[i], e8p);
++        }
+         __syncthreads();  // the previous tile's MMAs are done with sA / sB
+-        // weights of this tile -> sB
+         #pragma unroll
+         for (int i = 0; i < 8; ++i) {
+             float w[8];
+-            sb_decode8(d.c1, rr[i], w);
++            if (mx) rr[i].eff = ue8m0_f(s_e[(kt & 1) * 256 + (rb + 8 * i) * 4 + (uu >> 2)]);
++            sb_decode8(code, rr[i], w);
+             store8_h(sB + (size_t)(rb + 8 * i) * LDT + uu * 8, w);
+         }
+         // activations of this tile: warp w takes pairs w, w+4, ... (8 pairs each), lane owns 4 of the 128 latent values
+@@ -169,11 +198,20 @@
+             u.y = *reinterpret_cast<uint32_t*>(&h1);
+             *reinterpret_cast<uint2*>(sA + (size_t)q * LDT + lane * 4) = u;
+         }
+-        // next tile's raw words are requested before the MMAs
+         if (kt + 1 < COLS / 128) {
+-            const int sbi = (kt + 1) >> 1, uo = ((kt + 1) & 1) * 16 + uu;
+-            #pragma unroll
+-            for (int i = 0; i < 8; ++i) sb_load1(d.c1, d.base, ROWS, COLS, rowblk + rb + 8 * i, sbi, uo, rr[i]);
++            if (mx) {
++                #pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    const int s = (int)rr[i].b;
++                    rr[i].a = s < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)s * (COLS / 2) + (kt + 1) * 64 + uu * 4);
++                }
++                s_e[((kt + 1) & 1) * 256 + 2 * tid] = (uint8_t)mx_e_val(eb0, edsc, bn);
++                s_e[((kt + 1) & 1) * 256 + 2 * tid + 1] = (uint8_t)mx_e_val(eb1, edsc, bn + 1);
++            } else {
++                const int sbi = (kt + 1) >> 1, uo = ((kt + 1) & 1) * 16 + uu;
++                #pragma unroll
++                for (int i = 0; i < 8; ++i) sb_load1(code, d.base, ROWS, COLS, rowblk + rb + 8 * i, sbi, uo, rr[i]);
++            }
+         }
+         __syncthreads();
+         mma_tile(sA, sB, warp, acc);
+@@ -207,18 +245,48 @@
+     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[2];
+     wmma::fill_fragment(acc[0], 0.f);
+     wmma::fill_fragment(acc[1], 0.f);
++    // MXFP4 (any scale layout): rr[i].a = weight word, rr[i].b = compact row; the exponents of a tile (64 rows x 4 blocks) are decoded once into s_e
++    __shared__ __align__(16) uint8_t s_e[512];
++    const int code = d.c2;
++    const bool mx = is_mx(code);
++    MxMat M{};
++    const uint8_t* esrc = nullptr;
++    uint32_t edsc = 0;
+     SbRaw rr[8];
+-    #pragma unroll
+-    for (int i = 0; i < 8; ++i) sb_load1(d.c2, base, ROWS, COLS, rowblk + rb + 8 * i, 0, uu, rr[i]);
++    if (mx) {
++        M = mx_mat(code, base, ROWS, COLS);
++        mx_row_e(M, COLS, mx_srow(code, base, rowblk + (tid >> 1)), esrc, edsc);
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) {
++            const int s = mx_srow(code, base, rowblk + rb + 8 * i);
++            rr[i].b = (uint32_t)s;
++            rr[i].a = s < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)s * (COLS / 2) + uu * 4);
++        }
++        #pragma unroll
++        for (int j = 0; j < 2; ++j) s_e[2 * tid + j] = (uint8_t)mx_e_val(mx_e_byte(esrc, edsc, 2 * (tid & 1) + j), edsc, 2 * (tid & 1) + j);
++    } else {
++        #pragma unroll
++        for (int i = 0; i < 8; ++i) sb_load1(code, base, ROWS, COLS, rowblk + rb + 8 * i, 0, uu, rr[i]);
++    }
+     #pragma unroll 1
+     for (int kt = 0; kt < COLS / 128; ++kt) {
+-        #pragma unroll
+-        for (int i = 0; i < 8; ++i) sb_load2(d.c2, rr[i], e8p);
+-        __syncthreads();
++        const int bn = 4 * (kt + 1) + 2 * (tid & 1);
++        uint32_t eb0 = 0, eb1 = 0;
++        if (mx) {
++            if (kt + 1 < COLS / 128) {
++                eb0 = mx_e_byte(esrc, edsc, bn);
++                eb1 = mx_e_byte(esrc, edsc, bn + 1);
++            }
++        } else {
++            #pragma unroll
++            for (int i = 0; i < 8; ++i) sb_load2(code, rr[i], e8p);
++        }
++        __syncthreads();  // the previous tile's MMAs are done with sA / sB
+         #pragma unroll
+         for (int i = 0; i < 8; ++i) {
+             float w[8];
+-            sb_decode8(d.c2, rr[i], w);
++            if (mx) rr[i].eff = ue8m0_f(s_e[(kt & 1) * 256 + (rb + 8 * i) * 4 + (uu >> 2)]);
++            sb_decode8(code, rr[i], w);
+             store8_h(sB + (size_t)(rb + 8 * i) * LDT + uu * 8, w);
+         }
+         // activations: warp w takes pairs w, w+4, ...; lane reads 4 consecutive floats of the 128-wide tile
+@@ -234,9 +302,19 @@
+             *reinterpret_cast<uint2*>(sA + (size_t)q * LDT + lane * 4) = u;
+         }
+         if (kt + 1 < COLS / 128) {
+-            const int sbi = (kt + 1) >> 1, uo = ((kt + 1) & 1) * 16 + uu;
+-            #pragma unroll
+-            for (int i = 0; i < 8; ++i) sb_load1(d.c2, base, ROWS, COLS, rowblk + rb + 8 * i, sbi, uo, rr[i]);
++            if (mx) {
++                #pragma unroll
++                for (int i = 0; i < 8; ++i) {
++                    const int s = (int)rr[i].b;
++                    rr[i].a = s < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)s * (COLS / 2) + (kt + 1) * 64 + uu * 4);
++                }
++                s_e[((kt + 1) & 1) * 256 + 2 * tid] = (uint8_t)mx_e_val(eb0, edsc, bn);
++                s_e[((kt + 1) & 1) * 256 + 2 * tid + 1] = (uint8_t)mx_e_val(eb1, edsc, bn + 1);
++            } else {
++                const int sbi = (kt + 1) >> 1, uo = ((kt + 1) & 1) * 16 + uu;
++                #pragma unroll
++                for (int i = 0; i < 8; ++i) sb_load1(code, base, ROWS, COLS, rowblk + rb + 8 * i, sbi, uo, rr[i]);
++            }
+         }
+         __syncthreads();
+         mma_tile(sA, sB, warp, acc);
+@@ -350,11 +428,69 @@
+ // one block computes out[pair][rowblk .. rowblk+127] = W[rows] . x[pair] for the <= 64 pairs of a work item; returns the accumulators
+ template <int ROWS, int COLS, typename LoadA>
+ __device__ __forceinline__ void item_mma(int code, const uint8_t* base, const uint8_t* __restrict__ e8p, int rowblk, int cnt, __half* sA, __half* sB,
+-                                         LoadA load_a, Acc (&acc)[4]) {
++                                         uint8_t* s_e, LoadA load_a, Acc (&acc)[4]) {
+     const int tid = threadIdx.x, warp = tid >> 5;
+     const int u = tid & 7, rb = tid >> 3;
+     #pragma unroll
+     for (int mt = 0; mt < 4; ++mt) wmma::fill_fragment(acc[mt], 0.f);
++    auto mma_step = [&]() {
++        #pragma unroll
++        for (int ks = 0; ks < KT; ks += 16) {
++            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
++            wmma::load_matrix_sync(fb, sB + (size_t)(warp * 16) * LDT + ks, LDT);
++            #pragma unroll
++            for (int mt = 0; mt < 4; ++mt) {
++                if (mt * 16 < cnt) {
++                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
++                    wmma::load_matrix_sync(fa, sA + (size_t)(mt * 16) * LDT + ks, LDT);
++                    wmma::mma_sync(acc[mt], fa, fb, acc[mt]);
++                }
++            }
++        }
++    };
++    if (is_mx(code)) {
++        // MXFP4 (any scale layout): the exponents of a tile (128 rows x 2 blocks) are decoded once, one per thread, into s_e
++        const MxMat M = mx_mat(code, base, ROWS, COLS);
++        const uint8_t* esrc;
++        uint32_t edsc;
++        mx_row_e(M, COLS, mx_srow(code, base, rowblk + (tid >> 1)), esrc, edsc);
++        int sr[4];
++        uint32_t wa[4];
++        #pragma unroll
++        for (int i = 0; i < 4; ++i) {
++            sr[i] = mx_srow(code, base, rowblk + rb + 32 * i);
++            wa[i] = sr[i] < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)sr[i] * (COLS / 2) + u * 4);
++        }
++        s_e[tid] = (uint8_t)mx_e_val(mx_e_byte(esrc, edsc, tid & 1), edsc, tid & 1);
++        #pragma unroll 1
++        for (int kt = 0; kt < COLS / KT; ++kt) {
++            const int bn = 2 * (kt + 1) + (tid & 1);
++            const uint32_t eb = kt + 1 < COLS / KT ? mx_e_byte(esrc, edsc, bn) : 0u;
++            __syncthreads();
++            #pragma unroll
++            for (int i = 0; i < 4; ++i) {
++                __half* dst = sB + (size_t)(rb + 32 * i) * LDT + u * 8;
++                const float eff = ue8m0_f(s_e[(kt & 1) * 256 + (rb + 32 * i) * 2 + (u >> 2)]);
++                if (store_mx_h(dst, wa[i], eff)) continue;
++                SbRaw r;
++                r.a = wa[i];
++                r.eff = eff;
++                float w[8];
++                sb_decode8(code, r, w);
++                oldtc::store8_h(dst, w);
++            }
++            load_a(kt);
++            if (kt + 1 < COLS / KT) {
++                #pragma unroll
++                for (int i = 0; i < 4; ++i) wa[i] = sr[i] < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)sr[i] * (COLS / 2) + (kt + 1) * 32 + u * 4);
++                s_e[((kt + 1) & 1) * 256 + tid] = (uint8_t)mx_e_val(eb, edsc, bn);
++            }
++            __syncthreads();
++            mma_step();
++        }
++        __syncthreads();
++        return;
++    }
+     SbRaw rr[4];
+     #pragma unroll
+     for (int i = 0; i < 4; ++i) sb_load1(code, base, ROWS, COLS, rowblk + rb + 32 * i, 0, u, rr[i]);
+@@ -366,7 +502,6 @@
+         #pragma unroll
+         for (int i = 0; i < 4; ++i) {
+             __half* dst = sB + (size_t)(rb + 32 * i) * LDT + u * 8;
+-            if (code == DC_MX && store_mx_h(dst, rr[i].a, rr[i].eff)) continue;
+             float w[8];
+             sb_decode8(code, rr[i], w);
+             oldtc::store8_h(dst, w);
+@@ -378,19 +513,7 @@
+             for (int i = 0; i < 4; ++i) sb_load1(code, base, ROWS, COLS, rowblk + rb + 32 * i, sbi, uo, rr[i]);
+         }
+         __syncthreads();
+-        #pragma unroll
+-        for (int ks = 0; ks < KT; ks += 16) {
+-            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+-            wmma::load_matrix_sync(fb, sB + (size_t)(warp * 16) * LDT + ks, LDT);
+-            #pragma unroll
+-            for (int mt = 0; mt < 4; ++mt) {
+-                if (mt * 16 < cnt) {
+-                    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+-                    wmma::load_matrix_sync(fa, sA + (size_t)(mt * 16) * LDT + ks, LDT);
+-                    wmma::mma_sync(acc[mt], fa, fb, acc[mt]);
+-                }
+-            }
+-        }
++        mma_step();
+     }
+     __syncthreads();
+ }
+@@ -422,6 +545,7 @@
+     float* sC = reinterpret_cast<float*>(smem_raw);
+     __shared__ const __half* rows[MP];
+     __shared__ int pid[MP];
++    __shared__ __align__(16) uint8_t s_e[512];
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int rowblk = blockIdx.x * BROWS;
+     const int n_items = *ng;
+@@ -436,7 +560,7 @@
+             rows[threadIdx.x] = zsrc + (size_t)(p / K10) * COLS;
+         }
+         Acc acc[4];
+-        item_mma<ROWS, COLS>(d.c1, d.base, e8p, rowblk, cnt, sA, sB, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
++        item_mma<ROWS, COLS>(d.c1, d.base, e8p, rowblk, cnt, sA, sB, s_e, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
+         const bool fw = (d.flags & 2) != 0;
+         #pragma unroll
+         for (int hh = 0; hh < 2; ++hh) {
+@@ -481,6 +605,7 @@
+     float* sC = reinterpret_cast<float*>(smem_raw);
+     __shared__ const __half* rows[MP];
+     __shared__ int pid[MP];
++    __shared__ __align__(16) uint8_t s_e[512];
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int rowblk = blockIdx.x * BROWS;
+     const int n_items = *ng;
+@@ -494,7 +619,7 @@
+             rows[threadIdx.x] = a16 + (size_t)p * COLS;
+         }
+         Acc acc[4];
+-        item_mma<ROWS, COLS>(d.c2, d.base + d.w2off, e8p, rowblk, cnt, sA, sB, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
++        item_mma<ROWS, COLS>(d.c2, d.base + d.w2off, e8p, rowblk, cnt, sA, sB, s_e, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
+         #pragma unroll
+         for (int hh = 0; hh < 2; ++hh) {
+             if (hh * 32 < cnt) {
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_pack.cpp strata-v100-62/engine/src/nemochonk/ncx/ncx_pack.cpp
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_pack.cpp	2026-12-25 15:02:08.997186589 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_pack.cpp	2026-12-28 23:30:03.994578949 +0000
+@@ -1,9 +1,11 @@
+ #include "ncx_pack.hpp"
+ #include "ncx_gguf_prior.hpp"
++#include "ncx_mxsq.hpp"
+ 
+ #include <algorithm>
+ #include <atomic>
+ #include <cctype>
++#include <chrono>
+ #include <cmath>
+ #include <functional>
+ #include <thread>
+@@ -250,7 +252,206 @@
+ }
+ #endif
+ 
++static constexpr uint32_t MXSQ_NIB = 4096u * 768u / 2u;
++
++// squeeze decisions of one pack file and mode (<pack>.mxsq<mode>): the startup scan reads ~1.7 MB per expert, the cache 12 B
++namespace {
++struct MxsqHdr {
++    char magic[8];
++    uint64_t size, mtime_ns, n;
++    uint32_t mode, ver;
++};
++struct MxsqRec {
++    uint32_t bytes, w2off;
++    uint8_t c1, c2, sq, pad;
++};
++}  // namespace
++
++bool Pack::squeeze_mx(int threads, int mode, std::string& err) {
++    if (is_gguf || experts.empty()) return true;
++    const auto t0 = std::chrono::steady_clock::now();
++#if defined(__linux__)
++    const std::string cpath = path + ".mxsq" + std::to_string(mode);
++    struct stat pst {};
++    MxsqHdr want{};
++    const bool cacheable = fstat(fd, &pst) == 0;
++    if (cacheable) {
++        std::memcpy(want.magic, "NCXMXSQ1", 8);
++        want.size = (uint64_t)pst.st_size;
++        want.mtime_ns = (uint64_t)pst.st_mtim.tv_sec * 1000000000ull + (uint64_t)pst.st_mtim.tv_nsec;
++        want.n = experts.size();
++        want.mode = (uint32_t)mode;
++        want.ver = 1;
++        if (FILE* f = std::fopen(cpath.c_str(), "rb")) {
++            MxsqHdr h{};
++            std::vector<MxsqRec> rec(experts.size());
++            const bool got = std::fread(&h, sizeof h, 1, f) == 1 && std::memcmp(&h, &want, sizeof h) == 0 &&
++                             std::fread(rec.data(), sizeof(MxsqRec), rec.size(), f) == rec.size();
++            std::fclose(f);
++            if (got) {
++                uint64_t before = 0, after = 0, n_sq = 0;
++                for (size_t i = 0; i < experts.size(); ++i) {
++                    Expert& x = experts[i];
++                    const MxsqRec& r = rec[i];
++                    before += x.bytes;
++                    if (r.sq) {
++                        x.fbytes = x.bytes;
++                        x.fw2off = x.w2off;
++                        x.sq = r.sq;
++                        x.c1 = r.c1;
++                        x.c2 = r.c2;
++                        x.w2off = r.w2off;
++                        x.bytes = r.bytes;
++                        x.w1_raw_bytes = r.w2off;
++                        x.w2_raw_bytes = r.bytes - r.w2off;
++                        n_sq += (r.sq & 1) + (r.sq >> 1);
++                    }
++                    after += x.bytes;
++                }
++                mx_squeezed = n_sq > 0;
++                std::fprintf(stderr, "[ncx] MXFP4 scale squeeze (mode %d, from %s): %llu matrices, experts %.2f -> %.2f GiB\n", mode, cpath.c_str(),
++                             (unsigned long long)n_sq, before / 1073741824.0, after / 1073741824.0);
++                return true;
++            }
++        }
++    }
++#endif
++    std::atomic<size_t> next{0};
++    std::atomic<bool> ok{true};
++    std::atomic<uint64_t> n_mx{0}, n_sq{0}, before{0}, after{0}, n_dead{0}, n_dexp{0};
++    std::vector<std::thread> th;
++    for (int t = 0; t < std::max(1, threads); ++t)
++        th.emplace_back([&]() {
++            std::vector<uint8_t> s(4096 * 24), w1buf, w2nib;
++            uint64_t bm[64];
++            for (;;) {
++                const size_t i = next.fetch_add(1);
++                if (i >= experts.size() || !ok.load()) break;
++                Expert& x = experts[i];
++                before += x.bytes;
++                if (x.bytes == 0 || (x.c1 != C_MXFP4 && x.c2 != C_MXFP4)) { after += x.bytes; continue; }
++                uint32_t w1b = x.w2off, w2b = x.bytes - x.w2off;
++                uint8_t sq = 0, c1n = 0, c2n = 0;
++                const bool v3 = mode == 4 || mode == 5, dmode = mode == 3 || mode == 5;
++                auto mx_size = [&](const uint8_t* sc, int R, int K, uint8_t* code) {
++                    uint32_t n2, n3;
++                    if (v3 && mxs3_plan(sc, R, K, &n2, &n3)) {
++                        *code = (uint8_t)C_MXFP4_SQ3;
++                        return mxs3_bytes((uint32_t)R, (uint32_t)K, n2, n3);
++                    }
++                    const uint32_t nw = mxsq_count_wide(sc, R, K);
++                    *code = (uint8_t)C_MXFP4_SQ;
++                    return mxsq_scale_bytes((uint32_t)R, (uint32_t)K, nw);
++                };
++                bool dead = false;
++                if (dmode && x.c1 == C_MXFP4 && x.c2 == C_MXFP4) {
++                    w2nib.resize(MXSQ_NIB);
++                    if (!pread_all(w2nib.data(), x.off + x.w2off, MXSQ_NIB)) { ok = false; break; }
++                    const int nl = mxd_live_map(w2nib.data(), bm);
++                    if (nl < 4096) {
++                        w1buf.resize(x.w2off);
++                        if (!pread_all(w1buf.data(), x.off, x.w2off)) { ok = false; break; }
++                        std::vector<uint8_t> lsc;
++                        mxd_gather_scales(w1buf.data(), bm, lsc);
++                        uint8_t cc;
++                        const uint32_t b = MXD_MAP + (uint32_t)nl * 384u + mx_size(lsc.data(), nl, 768, &cc);
++                        if (b < w1b) {
++                            ++n_mx;
++                            w1b = b;
++                            sq |= 1;
++                            c1n = cc == C_MXFP4_SQ3 ? (uint8_t)C_MXFP4_SQD3 : (uint8_t)C_MXFP4_SQD;
++                            dead = true;
++                            n_dead += (uint64_t)(4096 - nl);
++                            ++n_dexp;
++                        }
++                    }
++                }
++                if (x.c1 == C_MXFP4 && !dead) {
++                    ++n_mx;
++                    if (!pread_all(s.data(), x.off + MXSQ_NIB, 4096 * 24)) { ok = false; break; }
++                    uint8_t cc;
++                    const uint32_t b = MXSQ_NIB + mx_size(s.data(), 4096, 768, &cc);
++                    if (b < w1b) { w1b = b; sq |= 1; c1n = cc; }
++                }
++                if (x.c2 == C_MXFP4) {
++                    ++n_mx;
++                    if (!pread_all(s.data(), x.off + x.w2off + MXSQ_NIB, 768 * 128)) { ok = false; break; }
++                    uint8_t cc;
++                    const uint32_t b = MXSQ_NIB + mx_size(s.data(), 768, 4096, &cc);
++                    if (b < w2b) { w2b = b; sq |= 2; c2n = cc; }
++                }
++                if (sq) {
++                    n_sq += (sq & 1) + (sq >> 1);
++                    x.fbytes = x.bytes;
++                    x.fw2off = x.w2off;
++                    x.sq = sq;
++                    if (sq & 1) x.c1 = c1n;
++                    if (sq & 2) x.c2 = c2n;
++                    x.w2off = w1b;
++                    x.bytes = w1b + w2b;
++                    x.w1_raw_bytes = w1b;
++                    x.w2_raw_bytes = w2b;
++                }
++                after += x.bytes;
++            }
++        });
++    for (auto& t : th) t.join();
++    if (!ok) { err = "expert scale read failed"; return false; }
++    mx_squeezed = n_sq > 0;
++#if defined(__linux__)
++    if (cacheable) {
++        std::vector<MxsqRec> rec(experts.size());
++        for (size_t i = 0; i < experts.size(); ++i) rec[i] = MxsqRec{experts[i].bytes, experts[i].w2off, experts[i].c1, experts[i].c2, experts[i].sq, 0};
++        const std::string tmp = cpath + ".tmp";
++        if (FILE* f = std::fopen(tmp.c_str(), "wb")) {
++            const bool w = std::fwrite(&want, sizeof want, 1, f) == 1 && std::fwrite(rec.data(), sizeof(MxsqRec), rec.size(), f) == rec.size();
++            if (std::fclose(f) == 0 && w) std::rename(tmp.c_str(), cpath.c_str());
++            else std::remove(tmp.c_str());
++        }
++    }
++#endif
++    std::fprintf(stderr, "[ncx] MXFP4 scale squeeze: %llu of %llu matrices, experts %.2f -> %.2f GiB (%.1fs)\n", (unsigned long long)n_sq.load(),
++                 (unsigned long long)n_mx.load(), before.load() / 1073741824.0, after.load() / 1073741824.0,
++                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
++    if (mode == 3 || mode == 5)
++        std::fprintf(stderr, "[ncx] dead neurons (all-zero w2 column) dropped from w1: %llu in %llu experts\n", (unsigned long long)n_dead.load(), (unsigned long long)n_dexp.load());
++    return true;
++}
++
+ bool Pack::pread_expert(const Expert& x, void* dst) const {
++    if (x.sq) {
++        thread_local std::vector<uint8_t> raw;
++        raw.resize(x.fbytes);
++        if (!pread_all(raw.data(), x.off, x.fbytes)) return false;
++        uint8_t* d = (uint8_t*)dst;
++        if (x.c1 == C_MXFP4_SQD || x.c1 == C_MXFP4_SQD3) {
++            uint64_t bm[64];
++            mxd_live_map(raw.data() + x.fw2off, bm);
++            if (mxd_pack_w1(raw.data(), bm, d, x.c1 == C_MXFP4_SQD3) != x.w2off) return false;
++        } else if (x.c1 == C_MXFP4_SQ3) {
++            std::memcpy(d, raw.data(), MXSQ_NIB);
++            if (MXSQ_NIB + mxs3_pack(raw.data() + MXSQ_NIB, 4096, 768, d + MXSQ_NIB) != x.w2off) return false;
++        } else if (x.sq & 1) {
++            std::memcpy(d, raw.data(), MXSQ_NIB);
++            const uint32_t nw = mxsq_pack(raw.data() + MXSQ_NIB, 4096, 768, d + MXSQ_NIB);
++            if (MXSQ_NIB + mxsq_scale_bytes(4096, 768, nw) != x.w2off) return false;
++        } else {
++            std::memcpy(d, raw.data(), x.fw2off);
++        }
++        uint8_t* d2 = d + x.w2off;
++        const uint8_t* r2 = raw.data() + x.fw2off;
++        if (x.c2 == C_MXFP4_SQ3) {
++            std::memcpy(d2, r2, MXSQ_NIB);
++            if (x.w2off + MXSQ_NIB + mxs3_pack(r2 + MXSQ_NIB, 768, 4096, d2 + MXSQ_NIB) != x.bytes) return false;
++        } else if (x.sq & 2) {
++            std::memcpy(d2, r2, MXSQ_NIB);
++            const uint32_t nw = mxsq_pack(r2 + MXSQ_NIB, 768, 4096, d2 + MXSQ_NIB);
++            if (x.w2off + MXSQ_NIB + mxsq_scale_bytes(768, 4096, nw) != x.bytes) return false;
++        } else {
++            std::memcpy(d2, r2, x.fbytes - x.fw2off);
++        }
++        return true;
++    }
+     if (!is_gguf) return pread_all(dst, x.off, x.bytes);
+     uint8_t* d = (uint8_t*)dst;
+     if (!pread_all(d, x.off, x.w1_raw_bytes)) return false;
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_pack.hpp strata-v100-62/engine/src/nemochonk/ncx/ncx_pack.hpp
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_pack.hpp	2026-12-25 15:02:08.997186589 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_pack.hpp	2026-12-28 22:51:58.109534754 +0000
+@@ -1,156 +1,160 @@
+-// ncx_pack.hpp - self-contained reader for NemoChonk .strata v3.1 packs (header, Section 0 manifest,
+-// Section 1 trunk tensors, Section 3 expert directory, Section 4 slabs, Section 5 golden vectors).
+-// Written against the REAL packs (nc-cuda lane): tensor names, formats and the Section 5 layout come
+-// from the shipped Compact pack, not from the docs.
+-#pragma once
+-#include <cstdint>
+-#include <memory>
+-#include <string>
+-#include <unordered_map>
+-#include <vector>
+-
+-namespace ncx {
+-
+-// ---- tiny JSON value (enough for the manifest, Section 5 header and prompt files) ----
+-struct Json {
+-    enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
+-    bool b = false;
+-    double num = 0;
+-    std::string str;
+-    std::vector<Json> arr;
+-    std::vector<std::pair<std::string, Json>> obj;
+-    const Json* get(const std::string& k) const;  // defined after the struct: libstdc++ 14 needs Json complete to iterate vector<pair<string, Json>>
+-    int64_t i64() const { return (int64_t)num; }
+-    Json();
+-    ~Json();
+-    Json(const Json&);
+-    Json(Json&&) noexcept;
+-    Json& operator=(const Json&);
+-    Json& operator=(Json&&) noexcept;
+-};
+-inline Json::Json() = default;
+-inline Json::~Json() = default;
+-inline Json::Json(const Json&) = default;
+-inline Json::Json(Json&&) noexcept = default;
+-inline Json& Json::operator=(const Json&) = default;
+-inline Json& Json::operator=(Json&&) noexcept = default;
+-inline const Json* Json::get(const std::string& k) const {
+-    for (auto& kv : obj) if (kv.first == k) return &kv.second;
+-    return nullptr;
+-}
+-bool json_parse(const char* s, size_t n, Json& out, std::string& err);
+-
+-enum Code : int {
+-    C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9,
+-    C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21,
+-    C_IQ1_S = 31, C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
+-    C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40,
+-#if defined(STRATA_USE_HIP)
+-    C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46
+-#else
+-    C_R4_IQ3S_32 = 41, C_R4_IQ3XXS_32 = 42, C_R4_IQ2_32 = 43,
+-    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46
+-#endif
+-};
+-#if defined(STRATA_USE_HIP)
+-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_32; }
+-#else
+-inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
+-inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
+-inline int r4_code_for(int code) {
+-    switch (code) {
+-        case C_IQ3_S:   return C_R4_IQ3S_32;
+-        case C_IQ3_XXS: return C_R4_IQ3XXS_32;
+-        case C_IQ2_XXS: return C_R4_IQ2_32;
+-        case C_IQ2_XS:  return C_R4_IQ2_16;
+-        case C_IQ2_S:   return C_R4_IQ2_16;
+-        case C_IQ1_S:   return C_R4_IQ1_32;
+-        case C_IQ1_M:   return C_R4_IQ1_16;
+-        default:        return 0;
+-    }
+-}
+-#endif
+-int code_from_name(const std::string& n);
+-// bytes of one [rows, cols] matrix in this codec (0 for unknown)
+-uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols);
+-
+-struct Tensor {
+-    std::string name, fmt;
+-    int code = 0;
+-    std::vector<int64_t> shape;
+-    uint64_t off = 0;    // absolute file offset
+-    uint64_t bytes = 0;
+-    bool fwht = false;
+-    int synth_idx = -1;  // >= 0: lives in Pack::synth_bufs[synth_idx] (GGUF load-time permuted/derived tensors)
+-    int64_t rows() const { return shape.size() >= 2 ? shape[0] : 1; }
+-    int64_t cols() const { return shape.empty() ? 0 : shape.back(); }
+-    int64_t numel() const { int64_t n = 1; for (auto s : shape) n *= s; return n; }
+-};
+-
+-struct Expert {
+-    uint8_t c1 = 0, c2 = 0;   // codec of w1 [4096,768] and w2 [768,4096]
+-    uint16_t flags = 0;       // bit0 w1 fwht128, bit1 w2 fwht128
+-    uint64_t off = 0;         // absolute file offset of w1 (or combined slab for .strata)
+-    uint64_t w2_file_off = 0; // absolute file offset of w2 (for .strata: off + w2off; for .gguf: ffn_down_exps slice)
+-    uint32_t bytes = 0, w2off = 0, lid = 0;
+-    uint32_t w1_raw_bytes = 0, w2_raw_bytes = 0;
+-    float p_hit = 0;
+-};
+-
+-struct S5Record {
+-    std::string code;
+-    int code_id = 0;
+-    int n_elems = 0;
+-    uint64_t enc_off = 0, enc_bytes = 0, dec_off = 0;
+-    double dot_f32 = 0, dot_fwht = 0;
+-};
+-
+-struct Pack {
+-    std::string path;
+-    const uint8_t* map = nullptr;
+-    uint64_t size = 0;
+-    int fd = -1;
+-    void* win_file = nullptr;  // Windows: file HANDLE and mapping HANDLE (unused on POSIX)
+-    void* win_map = nullptr;
+-    uint16_t profile = 0;
+-    uint64_t sec_off[6] = {}, sec_len[6] = {};
+-    std::string manifest_text;
+-    Json manifest;
+-    std::vector<Tensor> tensors;
+-    std::unordered_map<std::string, int> index;
+-    std::vector<int> layer_ids, moe_ids;
+-    int n_experts = 0;
+-    std::vector<Expert> experts;  // moe_slot * n_experts + e
+-    uint8_t e8p[256 * 8] = {};
+-    bool have_e8p = false;
+-    std::vector<S5Record> s5;
+-    const uint8_t* s5_blob = nullptr;  // base of the Section 5 binary blob
+-    uint64_t s5_x_off = 0;
+-
+-    bool open(const std::string& p, std::string& err);
+-    void close();
+-    ~Pack() { close(); }
+-    const Tensor* find(const std::string& name) const {
+-        auto it = index.find(name);
+-        return it == index.end() ? nullptr : &tensors[(size_t)it->second];
+-    }
+-    // Section 1 is read once, sequentially, into RAM (read_sec1) instead of being faulted in page by page
+-    uint8_t* sec1buf = nullptr;
+-    bool is_gguf = false;
+-    std::vector<std::vector<uint8_t>> synth_bufs;
+-    const uint8_t* ptr(const Tensor& t) const {
+-        if (t.synth_idx >= 0) return synth_bufs[(size_t)t.synth_idx].data();
+-        if (sec1buf && t.off >= sec_off[1] && t.off + t.bytes <= sec_off[1] + sec_len[1]) return sec1buf + (t.off - sec_off[1]);
+-        return map + t.off;
+-    }
+-    bool read_sec1(std::string& err, int threads = 4);
+-    void release_sec1();
+-    // read [off, off+n) of the file with pread (sequential/large requests, no page-fault storm)
+-    bool pread_all(void* dst, uint64_t off, uint64_t n) const;
+-    // read one expert slab (contiguous for .strata; separate w1 + w2 slices packed into [0, w2off) + [w2off, bytes) for .gguf)
+-    bool pread_expert(const Expert& x, void* dst) const;
+-    const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
+-    bool open_gguf(std::string& err);
+-};
+-
+-}  // namespace ncx
++// ncx_pack.hpp - self-contained reader for NemoChonk .strata v3.1 packs (header, Section 0 manifest,
++// Section 1 trunk tensors, Section 3 expert directory, Section 4 slabs, Section 5 golden vectors).
++// Written against the REAL packs (nc-cuda lane): tensor names, formats and the Section 5 layout come
++// from the shipped Compact pack, not from the docs.
++#pragma once
++#include <cstdint>
++#include <memory>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++namespace ncx {
++
++// ---- tiny JSON value (enough for the manifest, Section 5 header and prompt files) ----
++struct Json {
++    enum Type { Null, Bool, Num, Str, Arr, Obj } type = Null;
++    bool b = false;
++    double num = 0;
++    std::string str;
++    std::vector<Json> arr;
++    std::vector<std::pair<std::string, Json>> obj;
++    const Json* get(const std::string& k) const;  // defined after the struct: libstdc++ 14 needs Json complete to iterate vector<pair<string, Json>>
++    int64_t i64() const { return (int64_t)num; }
++    Json();
++    ~Json();
++    Json(const Json&);
++    Json(Json&&) noexcept;
++    Json& operator=(const Json&);
++    Json& operator=(Json&&) noexcept;
++};
++inline Json::Json() = default;
++inline Json::~Json() = default;
++inline Json::Json(const Json&) = default;
++inline Json::Json(Json&&) noexcept = default;
++inline Json& Json::operator=(const Json&) = default;
++inline Json& Json::operator=(Json&&) noexcept = default;
++inline const Json* Json::get(const std::string& k) const {
++    for (auto& kv : obj) if (kv.first == k) return &kv.second;
++    return nullptr;
++}
++bool json_parse(const char* s, size_t n, Json& out, std::string& err);
++
++enum Code : int {
++    C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9, C_MXFP4_SQ = 10, C_MXFP4_SQD = 12, C_MXFP4_SQ3 = 13, C_MXFP4_SQD3 = 14,
++    C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21,
++    C_IQ1_S = 31, C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
++    C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40,
++#if defined(STRATA_USE_HIP)
++    C_R4_IQ3S = 41, C_R4_IQ3XXS = 42, C_R4_IQ2_32 = 43, C_R4_IQ2_16 = 44, C_R4_IQ1_16 = 45, C_R4_IQ1_32 = 46
++#else
++    C_R4_IQ3S_32 = 41, C_R4_IQ3XXS_32 = 42, C_R4_IQ2_32 = 43,
++    C_R4_IQ1_32 = 44, C_R4_IQ2_16 = 45, C_R4_IQ1_16 = 46
++#endif
++};
++#if defined(STRATA_USE_HIP)
++inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_32; }
++#else
++inline bool code_is_r4(int code) { return code >= C_R4_IQ3S_32 && code <= C_R4_IQ1_16; }
++inline bool code_is_gguf_iq(int code) { return code >= C_IQ1_S && code <= C_R4_IQ1_16; }
++inline int r4_code_for(int code) {
++    switch (code) {
++        case C_IQ3_S:   return C_R4_IQ3S_32;
++        case C_IQ3_XXS: return C_R4_IQ3XXS_32;
++        case C_IQ2_XXS: return C_R4_IQ2_32;
++        case C_IQ2_XS:  return C_R4_IQ2_16;
++        case C_IQ2_S:   return C_R4_IQ2_16;
++        case C_IQ1_S:   return C_R4_IQ1_32;
++        case C_IQ1_M:   return C_R4_IQ1_16;
++        default:        return 0;
++    }
++}
++#endif
++int code_from_name(const std::string& n);
++// bytes of one [rows, cols] matrix in this codec (0 for unknown)
++uint64_t matrix_bytes(int code, uint64_t rows, uint64_t cols);
++
++struct Tensor {
++    std::string name, fmt;
++    int code = 0;
++    std::vector<int64_t> shape;
++    uint64_t off = 0;    // absolute file offset
++    uint64_t bytes = 0;
++    bool fwht = false;
++    int synth_idx = -1;  // >= 0: lives in Pack::synth_bufs[synth_idx] (GGUF load-time permuted/derived tensors)
++    int64_t rows() const { return shape.size() >= 2 ? shape[0] : 1; }
++    int64_t cols() const { return shape.empty() ? 0 : shape.back(); }
++    int64_t numel() const { int64_t n = 1; for (auto s : shape) n *= s; return n; }
++};
++
++struct Expert {
++    uint8_t c1 = 0, c2 = 0;   // codec of w1 [4096,768] and w2 [768,4096]
++    uint16_t flags = 0;       // bit0 w1 fwht128, bit1 w2 fwht128
++    uint64_t off = 0;         // absolute file offset of w1 (or combined slab for .strata)
++    uint64_t w2_file_off = 0; // absolute file offset of w2 (for .strata: off + w2off; for .gguf: ffn_down_exps slice)
++    uint32_t bytes = 0, w2off = 0, lid = 0;
++    uint32_t w1_raw_bytes = 0, w2_raw_bytes = 0;
++    float p_hit = 0;
++    uint8_t sq = 0;
++    uint32_t fbytes = 0, fw2off = 0;
++};
++
++struct S5Record {
++    std::string code;
++    int code_id = 0;
++    int n_elems = 0;
++    uint64_t enc_off = 0, enc_bytes = 0, dec_off = 0;
++    double dot_f32 = 0, dot_fwht = 0;
++};
++
++struct Pack {
++    std::string path;
++    const uint8_t* map = nullptr;
++    uint64_t size = 0;
++    int fd = -1;
++    void* win_file = nullptr;  // Windows: file HANDLE and mapping HANDLE (unused on POSIX)
++    void* win_map = nullptr;
++    uint16_t profile = 0;
++    uint64_t sec_off[6] = {}, sec_len[6] = {};
++    std::string manifest_text;
++    Json manifest;
++    std::vector<Tensor> tensors;
++    std::unordered_map<std::string, int> index;
++    std::vector<int> layer_ids, moe_ids;
++    int n_experts = 0;
++    std::vector<Expert> experts;  // moe_slot * n_experts + e
++    uint8_t e8p[256 * 8] = {};
++    bool have_e8p = false;
++    std::vector<S5Record> s5;
++    const uint8_t* s5_blob = nullptr;  // base of the Section 5 binary blob
++    uint64_t s5_x_off = 0;
++    bool mx_squeezed = false;
++
++    bool open(const std::string& p, std::string& err);
++    bool squeeze_mx(int threads, int mode, std::string& err);
++    void close();
++    ~Pack() { close(); }
++    const Tensor* find(const std::string& name) const {
++        auto it = index.find(name);
++        return it == index.end() ? nullptr : &tensors[(size_t)it->second];
++    }
++    // Section 1 is read once, sequentially, into RAM (read_sec1) instead of being faulted in page by page
++    uint8_t* sec1buf = nullptr;
++    bool is_gguf = false;
++    std::vector<std::vector<uint8_t>> synth_bufs;
++    const uint8_t* ptr(const Tensor& t) const {
++        if (t.synth_idx >= 0) return synth_bufs[(size_t)t.synth_idx].data();
++        if (sec1buf && t.off >= sec_off[1] && t.off + t.bytes <= sec_off[1] + sec_len[1]) return sec1buf + (t.off - sec_off[1]);
++        return map + t.off;
++    }
++    bool read_sec1(std::string& err, int threads = 4);
++    void release_sec1();
++    // read [off, off+n) of the file with pread (sequential/large requests, no page-fault storm)
++    bool pread_all(void* dst, uint64_t off, uint64_t n) const;
++    // read one expert slab (contiguous for .strata; separate w1 + w2 slices packed into [0, w2off) + [w2off, bytes) for .gguf)
++    bool pread_expert(const Expert& x, void* dst) const;
++    const Expert& expert(int moe_slot, int e) const { return experts[(size_t)moe_slot * (size_t)n_experts + (size_t)e]; }
++    bool open_gguf(std::string& err);
++};
++
++}  // namespace ncx
+diff -ruN strata-v100-61/engine/src/nemochonk/ncx/ncx_sm86_experts.cuh strata-v100-62/engine/src/nemochonk/ncx/ncx_sm86_experts.cuh
+--- strata-v100-61/engine/src/nemochonk/ncx/ncx_sm86_experts.cuh	2026-12-25 15:02:08.999186588 +0000
++++ strata-v100-62/engine/src/nemochonk/ncx/ncx_sm86_experts.cuh	2026-12-28 22:51:58.129534771 +0000
+@@ -149,16 +149,18 @@
+                                          const uint8_t* e8p, const uint32_t* lut, float (&acc)[4]) {
+     constexpr int ROWS = 4096, COLS = 768;
+     if constexpr (C == DC_MX) {
+-        const uint8_t* wb = d.base;
+-        const uint8_t* sb = wb + (size_t)ROWS * (COLS >> 1);
++        const MxMat M = mx_mat(d.c1, d.base, ROWS, COLS);
+         uint32_t wv[4][3], ev[4][3];
+         #pragma unroll
+-        for (int j = 0; j < 4; ++j)
++        for (int j = 0; j < 4; ++j) {
++            const int s = mx_srow(d.c1, d.base, r0 + j);
+             #pragma unroll
+             for (int it = 0; it < 3; ++it) {
+-                wv[j][it] = *reinterpret_cast<const uint32_t*>(wb + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
+-                ev[j][it] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
++                int e;
++                mx_load_s(M, COLS, s, it * 8 + (lane >> 2), lane & 3, wv[j][it], e);
++                ev[j][it] = (uint32_t)e;
+             }
++        }
+         #pragma unroll
+         for (int j = 0; j < 4; ++j) {
+             float a = 0.f;
+@@ -188,18 +190,25 @@
+ 
+ // sp-micro: MXFP4 first matrix, weight words / UE8M0 scales of one 4-row group (the loads of w1_group's MX branch, split out so the next
+ // group's words can be requested before the current group is multiplied, and the first group's before the activation prologue)
+-__device__ __forceinline__ void w1_mx_load(const ExpDesc& d, int r0, int lane, uint32_t (&wv)[4][3], uint32_t (&ev)[4][3]) {
+-    constexpr int ROWS = 4096, COLS = 768;
+-    const uint8_t* wb = d.base;
+-    const uint8_t* sb = wb + (size_t)ROWS * (COLS >> 1);
++__device__ __forceinline__ void w1_mx_load(const uint8_t* m, int r0, int lane, uint32_t (&wv)[4][3], uint32_t (&ev)[4][3]) {
++    const uint8_t* sc = m + 4096 * 384;
+     #pragma unroll
+     for (int j = 0; j < 4; ++j)
+         #pragma unroll
+         for (int it = 0; it < 3; ++it) {
+-            wv[j][it] = *reinterpret_cast<const uint32_t*>(wb + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
+-            ev[j][it] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
++            wv[j][it] = *reinterpret_cast<const uint32_t*>(m + (size_t)(r0 + j) * 384 + it * 128 + lane * 4);
++            ev[j][it] = sc[(size_t)(r0 + j) * 24 + it * 8 + (lane >> 2)];
+         }
+ }
++// squeezed MXFP4 first matrix: weight words of rows r0+o .. r0+o+3; with dead-drop the compact rows of r0 .. r0+15 are in lanes 0..15 of ms (-1: dead, zero words)
++__device__ __forceinline__ void w1_sq_words(const uint8_t* m, bool dead, int ms, int r0, int o, int lane, uint32_t (&wv)[4][3]) {
++    #pragma unroll
++    for (int j = 0; j < 4; ++j) {
++        const int s = dead ? __shfl_sync(0xffffffffu, ms, o + j) : r0 + o + j;
++        #pragma unroll
++        for (int it = 0; it < 3; ++it) wv[j][it] = s < 0 ? 0u : *reinterpret_cast<const uint32_t*>(m + (size_t)s * 384 + it * 128 + lane * 4);
++    }
++}
+ 
+ template <bool X16>
+ __global__ void __launch_bounds__(256) k_w1q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+@@ -211,18 +220,39 @@
+     __shared__ float xsc[6];
+     __shared__ __align__(16) float hs[128];
+     __shared__ __align__(16) uint32_t lut[4096];
++    __shared__ __align__(16) uint8_t se[128 * 24];
+     const int idx = (int)blockIdx.y + p_off;
+     const int p = pl ? pl[idx] : idx;
+     const int t = p / K10;
+     const ExpDesc d = tab[ids[p]];
+     if (d.base == nullptr) return;  // sp-moe: expert not in the pool (device-side residency table): another launch computes this pair
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-    if (d.c1 == DC_S3) init_s3_lut(lut);
++    const int code = d.c1;
++    if (code == DC_S3) init_s3_lut(lut);
+     const int chunk = blockIdx.x;
++    const int r0 = chunk * 128 + warp * 16;
++    const bool mx = is_mx(code), raw = code == DC_MX, dead = mx_dead(code);
+     // sp-micro: MXFP4 weights do not depend on the activation: request group 0 now, so its DRAM latency overlaps the prologue below
+-    const bool mx = d.c1 == DC_MX;
+     uint32_t wvn[4][3], evn[4][3];
+-    if (mx) w1_mx_load(d, chunk * 128 + warp * 16, lane, wvn, evn);
++    MxMat M{};
++    int ms = 0;
++    if (raw) {
++        w1_mx_load(d.base, r0, lane, wvn, evn);
++    } else if (mx) {
++        M = mx_mat(code, d.base, 4096, COLS);
++        if (dead) ms = mx_srow(code, d.base, r0 + (lane & 15));
++        w1_sq_words(M.m, dead, ms, r0, 0, lane, wvn);
++        // squeezed scales: decoded once per block (one row per thread of warps 4..7) instead of once per lane load
++        if (threadIdx.x >= 128) {
++            const int lr = threadIdx.x - 128;
++            const int s = dead ? mx_srow(code, d.base, chunk * 128 + lr) : chunk * 128 + lr;
++            if (s >= 0) mxq_row_exps<COLS, 24>(M, s, 0, se + lr * 24);
++            else {
++                #pragma unroll
++                for (int k = 0; k < 6; ++k) reinterpret_cast<uint32_t*>(se + lr * 24)[k] = 0x7F7F7F7Fu;
++            }
++        }
++    }
+     if (warp < COLS / 128) {
+         float v[4];
+         const __nv_bfloat16* zr = zb + (size_t)t * COLS + warp * 128 + lane * 4;
+@@ -246,7 +276,7 @@
+         else xlo[it] = make_int2(0, 0);
+         xl[it] = xsc[it * 2 + (lane >> 4)];
+     }
+-    if (mx) {
++    if (raw) {
+         // software pipeline: the words of group g+1 are in flight while group g is multiplied (same arithmetic, same order)
+         #pragma unroll
+         for (int g = 0; g < 4; ++g) {
+@@ -255,7 +285,7 @@
+             for (int j = 0; j < 4; ++j)
+                 #pragma unroll
+                 for (int it = 0; it < 3; ++it) { wv[j][it] = wvn[j][it]; ev[j][it] = evn[j][it]; }
+-            if (g < 3) w1_mx_load(d, chunk * 128 + warp * 16 + (g + 1) * 4, lane, wvn, evn);
++            if (g < 3) w1_mx_load(d.base, r0 + (g + 1) * 4, lane, wvn, evn);
+             float acc[4];
+             #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+@@ -270,13 +300,37 @@
+                 if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
+             }
+         }
++    } else if (mx) {
++        #pragma unroll
++        for (int g = 0; g < 4; ++g) {
++            uint32_t wv[4][3];
++            #pragma unroll
++            for (int j = 0; j < 4; ++j)
++                #pragma unroll
++                for (int it = 0; it < 3; ++it) wv[j][it] = wvn[j][it];
++            if (g < 3) w1_sq_words(M.m, dead, ms, r0, (g + 1) * 4, lane, wvn);
++            float acc[4];
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const uint8_t* er = se + (warp * 16 + g * 4 + j) * 24 + (lane >> 2);
++                float a = 0.f;
++                #pragma unroll
++                for (int it = 0; it < 3; ++it) a = fmaf(mx_val<X16>(wv[j][it], xh[it], xlo[it], er[it * 8]), xl[it], a);
++                acc[j] = a;
++            }
++            #pragma unroll
++            for (int j = 0; j < 4; ++j) {
++                const float v = warp_sum(acc[j]);
++                if (lane == 0) hs[warp * 16 + g * 4 + j] = v;
++            }
++        }
+     } else {
+         _Pragma(NCX_STR(unroll NCX_W1G_UNROLL))
+         for (int g = 0; g < 4; ++g) {
+-            const int r0 = chunk * 128 + warp * 16 + g * 4;
++            const int rg = r0 + g * 4;
+             float acc[4];
+-            if (d.c1 == DC_E8P) w1_group<DC_E8P, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
+-            else w1_group<DC_S3, X16>(d, r0, lane, xh, xlo, xl, e8p, lut, acc);
++            if (code == DC_E8P) w1_group<DC_E8P, X16>(d, rg, lane, xh, xlo, xl, e8p, lut, acc);
++            else w1_group<DC_S3, X16>(d, rg, lane, xh, xlo, xl, e8p, lut, acc);
+             #pragma unroll
+             for (int j = 0; j < 4; ++j) {
+                 const float v = warp_sum(acc[j]);
+@@ -308,7 +362,6 @@
+     constexpr int ROWS = 768, COLS = 4096;
+     const uint8_t* base = d.base + d.w2off;
+     if constexpr (C == DC_MX) {
+-        const uint8_t* sb = base + (size_t)ROWS * (COLS >> 1);
+         #pragma unroll 1
+         for (int i0 = 0; i0 < 16; i0 += 8) {
+             uint32_t wv[RW][8], ev[RW][8];
+@@ -317,8 +370,9 @@
+                 #pragma unroll
+                 for (int u = 0; u < 8; ++u) {
+                     const int it = i0 + u;
+-                    wv[j][u] = *reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
+-                    ev[j][u] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
++                    int e;
++                    mx_load2(d.c2, base, ROWS, COLS, r0 + j, it * 8 + (lane >> 2), lane & 3, wv[j][u], e);
++                    ev[j][u] = (uint32_t)e;
+                 }
+             #pragma unroll
+             for (int u = 0; u < 8; ++u) {
+@@ -358,19 +412,24 @@
+ 
+ // sp-micro: MXFP4 second matrix, the words / scales of 8 superblocks (half of a row) for RW rows, requested without touching the activation
+ template <int RW>
+-__device__ __forceinline__ void w2_mx_load(const ExpDesc& d, int r0, int lane, int i0, uint32_t (&wv)[RW][8], uint32_t (&ev)[RW][8]) {
+-    constexpr int ROWS = 768, COLS = 4096;
+-    const uint8_t* base = d.base + d.w2off;
+-    const uint8_t* sb = base + (size_t)ROWS * (COLS >> 1);
++__device__ __forceinline__ void w2_mx_load(const uint8_t* base, int r0, int lane, int i0, uint32_t (&wv)[RW][8], uint32_t (&ev)[RW][8]) {
++    const uint8_t* sc = base + 768 * 2048;
+     #pragma unroll
+     for (int j = 0; j < RW; ++j)
+         #pragma unroll
+         for (int u = 0; u < 8; ++u) {
+             const int it = i0 + u;
+-            wv[j][u] = *reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * (COLS >> 1) + it * 128 + lane * 4);
+-            ev[j][u] = sb[(size_t)(r0 + j) * (COLS >> 5) + it * 8 + (lane >> 2)];
++            wv[j][u] = *reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * 2048 + it * 128 + lane * 4);
++            ev[j][u] = sc[(size_t)(r0 + j) * 128 + it * 8 + (lane >> 2)];
+         }
+ }
++template <int RW>
++__device__ __forceinline__ void w2_sq_words(const uint8_t* base, int r0, int lane, int i0, uint32_t (&wv)[RW][8]) {
++    #pragma unroll
++    for (int j = 0; j < RW; ++j)
++        #pragma unroll
++        for (int u = 0; u < 8; ++u) wv[j][u] = *reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * 2048 + (i0 + u) * 128 + lane * 4);
++}
+ template <int RW, bool X16>
+ __device__ __forceinline__ void w2_mx_mul(int i0, int lane, const int8_t* xq, const int8_t* xr, const float* xsc, const uint32_t (&wv)[RW][8],
+                                           const uint32_t (&ev)[RW][8], float (&acc)[RW]) {
+@@ -385,27 +444,50 @@
+         for (int j = 0; j < RW; ++j) acc[j] = fmaf(mx_val<X16>(wv[j][u], xh, xlo, ev[j][u]), xl, acc[j]);
+     }
+ }
++template <int RW, bool X16>
++__device__ __forceinline__ void w2_sq_mul(int i0, int lane, const int8_t* xq, const int8_t* xr, const float* xsc, const uint32_t (&wv)[RW][8],
++                                          const uint8_t* se, float (&acc)[RW]) {
++    #pragma unroll
++    for (int u = 0; u < 8; ++u) {
++        const int it = i0 + u;
++        const int2 xh = *reinterpret_cast<const int2*>(xq + it * 256 + lane * 8);
++        int2 xlo = make_int2(0, 0);
++        if constexpr (X16) xlo = *reinterpret_cast<const int2*>(xr + it * 256 + lane * 8);
++        const float xl = xsc[it * 2 + (lane >> 4)];
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) acc[j] = fmaf(mx_val<X16>(wv[j][u], xh, xlo, se[j * 128 + it * 8 + (lane >> 2)]), xl, acc[j]);
++    }
++}
+ 
+ template <int RW, bool X16>
+ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                                              const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
+                                              float* __restrict__ y, int p_off = 0) {
++    static_assert(RW == 2, "squeezed-scale prologue assumes 16 rows per block");
+     constexpr int ROWS = 768, COLS = 4096;
+     __shared__ __align__(16) int8_t xq[COLS];
+     __shared__ __align__(16) int8_t xr[X16 ? COLS : 16];
+     __shared__ float xsc[32];
+     __shared__ __align__(16) uint32_t lut[4096];
++    __shared__ __align__(16) uint8_t se[8 * RW * 128];
+     const int idx = (int)blockIdx.y + p_off;
+     const int p = pl ? pl[idx] : idx;
+     const ExpDesc d = tab[ids[p]];
+     if (d.base == nullptr) return;  // see k_w1q
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+-    if (d.c2 == DC_S3) init_s3_lut(lut);
++    const int code = d.c2;
++    if (code == DC_S3) init_s3_lut(lut);
++    const uint8_t* base = d.base + d.w2off;
+     const int r0 = blockIdx.x * (8 * RW) + warp * RW;
+     // sp-micro: MXFP4 words of the first half of the rows are requested before the activation is staged and the barrier is passed
+-    const bool mx = d.c2 == DC_MX;
++    const bool mx = is_mx(code), raw = code == DC_MX;
+     uint32_t wa[RW][8], ea[RW][8];
+-    if (mx) w2_mx_load<RW>(d, r0, lane, 0, wa, ea);
++    if (raw) w2_mx_load<RW>(base, r0, lane, 0, wa, ea);
++    else if (mx) {
++        w2_sq_words<RW>(base, r0, lane, 0, wa);
++        const int lr = threadIdx.x >> 4, sub = threadIdx.x & 15;
++        mxq_row_exps<COLS, 8>(mx_mat(code, base, ROWS, COLS), blockIdx.x * (8 * RW) + lr, sub * 8, se + lr * 128 + sub * 8);
++    }
+     const int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
+     *reinterpret_cast<uint4*>(xq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
+     if constexpr (X16) *reinterpret_cast<uint4*>(xr + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + 4096 + threadIdx.x * 16);
+@@ -414,12 +496,17 @@
+     float acc[RW];
+     #pragma unroll
+     for (int j = 0; j < RW; ++j) acc[j] = 0.f;
+-    if (mx) {
++    if (raw) {
+         uint32_t wb[RW][8], eb[RW][8];
+-        w2_mx_load<RW>(d, r0, lane, 8, wb, eb);  // second half in flight while the first is multiplied
++        w2_mx_load<RW>(base, r0, lane, 8, wb, eb);  // second half in flight while the first is multiplied
+         w2_mx_mul<RW, X16>(0, lane, xq, xr, xsc, wa, ea, acc);
+         w2_mx_mul<RW, X16>(8, lane, xq, xr, xsc, wb, eb, acc);
+-    } else if (d.c2 == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
++    } else if (mx) {
++        uint32_t wb[RW][8];
++        w2_sq_words<RW>(base, r0, lane, 8, wb);
++        w2_sq_mul<RW, X16>(0, lane, xq, xr, xsc, wa, se + warp * RW * 128, acc);
++        w2_sq_mul<RW, X16>(8, lane, xq, xr, xsc, wb, se + warp * RW * 128, acc);
++    } else if (code == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
+     else w2_rows<DC_S3, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
+     #pragma unroll
+     for (int j = 0; j < RW; ++j) {

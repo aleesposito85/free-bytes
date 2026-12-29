@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="340" viewBox="0 0 820 340">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="20.00" y="22.00" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#191919" text-anchor="start" font-weight="bold">Spread of exponents within a row (max − min), share of rows</text>
+<text x="180.00" y="58.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="end" font-weight="normal">NemoChonk-Nano w1</text>
+<rect x="190.00" y="44.00" width="27.31" height="20.00" rx="0" fill="#e8f1fc"/>
+<rect x="218.31" y="44.00" width="497.02" height="20.00" rx="0" fill="#9dc8f7"/>
+<text x="467.32" y="58.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">84%</text>
+<rect x="716.33" y="44.00" width="62.66" height="20.00" rx="0" fill="#519ced"/>
+<text x="748.17" y="58.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">11%</text>
+<rect x="780.00" y="44.00" width="0.50" height="20.00" rx="0" fill="#2370cd"/>
+<text x="180.00" y="88.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="end" font-weight="normal">NemoChonk-Nano w2</text>
+<rect x="190.00" y="74.00" width="356.30" height="20.00" rx="0" fill="#9dc8f7"/>
+<text x="368.65" y="88.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">61%</text>
+<rect x="547.30" y="74.00" width="220.13" height="20.00" rx="0" fill="#519ced"/>
+<text x="657.87" y="88.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">37%</text>
+<rect x="768.43" y="74.00" width="10.09" height="20.00" rx="0" fill="#2370cd"/>
+<rect x="779.52" y="74.00" width="0.50" height="20.00" rx="0" fill="#0f4a96"/>
+<rect x="779.84" y="74.00" width="0.50" height="20.00" rx="0" fill="#191919"/>
+<text x="180.00" y="118.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="end" font-weight="normal">NemoChonk-Flash w1</text>
+<rect x="190.00" y="104.00" width="1.78" height="20.00" rx="0" fill="#e8f1fc"/>
+<rect x="192.78" y="104.00" width="472.18" height="20.00" rx="0" fill="#9dc8f7"/>
+<text x="429.37" y="118.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">80%</text>
+<rect x="665.96" y="104.00" width="113.03" height="20.00" rx="0" fill="#519ced"/>
+<text x="722.98" y="118.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">19%</text>
+<rect x="779.99" y="104.00" width="0.50" height="20.00" rx="0" fill="#2370cd"/>
+<text x="180.00" y="148.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="end" font-weight="normal">NemoChonk-Flash w2</text>
+<rect x="190.00" y="134.00" width="226.64" height="20.00" rx="0" fill="#9dc8f7"/>
+<text x="303.82" y="148.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">39%</text>
+<rect x="417.64" y="134.00" width="230.81" height="20.00" rx="0" fill="#519ced"/>
+<text x="533.55" y="148.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">39%</text>
+<rect x="649.45" y="134.00" width="95.14" height="20.00" rx="0" fill="#2370cd"/>
+<text x="697.52" y="148.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">16%</text>
+<rect x="745.59" y="134.00" width="24.53" height="20.00" rx="0" fill="#0f4a96"/>
+<rect x="771.12" y="134.00" width="7.88" height="20.00" rx="0" fill="#191919"/>
+<text x="180.00" y="178.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="end" font-weight="normal">DeepSeek-V4-Flash w1</text>
+<rect x="190.00" y="164.00" width="0.50" height="20.00" rx="0" fill="#e8f1fc"/>
+<rect x="190.00" y="164.00" width="535.49" height="20.00" rx="0" fill="#9dc8f7"/>
+<text x="458.25" y="178.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">91%</text>
+<rect x="726.49" y="164.00" width="52.34" height="20.00" rx="0" fill="#519ced"/>
+<text x="753.16" y="178.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">9%</text>
+<rect x="779.83" y="164.00" width="0.50" height="20.00" rx="0" fill="#2370cd"/>
+<rect x="779.99" y="164.00" width="0.50" height="20.00" rx="0" fill="#0f4a96"/>
+<rect x="780.00" y="164.00" width="0.50" height="20.00" rx="0" fill="#191919"/>
+<text x="180.00" y="208.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="end" font-weight="normal">DeepSeek-V4-Flash w2</text>
+<rect x="190.00" y="194.00" width="0.50" height="20.00" rx="0" fill="#e8f1fc"/>
+<rect x="190.00" y="194.00" width="556.79" height="20.00" rx="0" fill="#9dc8f7"/>
+<text x="468.90" y="208.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">95%</text>
+<rect x="747.79" y="194.00" width="30.86" height="20.00" rx="0" fill="#519ced"/>
+<rect x="779.65" y="194.00" width="0.50" height="20.00" rx="0" fill="#2370cd"/>
+<rect x="779.97" y="194.00" width="0.50" height="20.00" rx="0" fill="#0f4a96"/>
+<rect x="780.00" y="194.00" width="0.50" height="20.00" rx="0" fill="#191919"/>
+<text x="180.00" y="238.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="end" font-weight="normal">DeepSeek-V4-Flash w3</text>
+<rect x="190.00" y="224.00" width="0.50" height="20.00" rx="0" fill="#e8f1fc"/>
+<rect x="190.00" y="224.00" width="532.10" height="20.00" rx="0" fill="#9dc8f7"/>
+<text x="456.55" y="238.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">90%</text>
+<rect x="723.10" y="224.00" width="55.72" height="20.00" rx="0" fill="#519ced"/>
+<text x="751.46" y="238.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">10%</text>
+<rect x="779.82" y="224.00" width="0.50" height="20.00" rx="0" fill="#2370cd"/>
+<rect x="779.99" y="224.00" width="0.50" height="20.00" rx="0" fill="#0f4a96"/>
+<rect x="780.00" y="224.00" width="0.50" height="20.00" rx="0" fill="#191919"/>
+<rect x="190.00" y="266.00" width="12.00" height="12.00" rx="0" fill="#e8f1fc" stroke="#bdbdbd" stroke-width="1"/>
+<text x="208.00" y="276.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">0 (constant)</text>
+<rect x="285.00" y="266.00" width="12.00" height="12.00" rx="0" fill="#9dc8f7"/>
+<text x="303.00" y="276.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">1</text>
+<rect x="380.00" y="266.00" width="12.00" height="12.00" rx="0" fill="#519ced"/>
+<text x="398.00" y="276.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">2</text>
+<rect x="475.00" y="266.00" width="12.00" height="12.00" rx="0" fill="#2370cd"/>
+<text x="493.00" y="276.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">3</text>
+<rect x="570.00" y="266.00" width="12.00" height="12.00" rx="0" fill="#0f4a96"/>
+<text x="588.00" y="276.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">4</text>
+<rect x="665.00" y="266.00" width="12.00" height="12.00" rx="0" fill="#191919"/>
+<text x="683.00" y="276.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">5+</text>
+<text x="190.00" y="300.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#666666" text-anchor="start" font-weight="normal">v2 stores spreads 0–3 in 2 bits; v3 stores spreads 0–1 in 1 bit and 2–3 in 2 bits; 4+ rows are stored raw.</text>
+</svg>

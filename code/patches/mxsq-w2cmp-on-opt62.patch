@@ -1,0 +1,721 @@
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_codec.cuh strata-v100-dc/engine/src/nemochonk/ncx/ncx_codec.cuh
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_codec.cuh	2026-12-28 22:51:57.936534605 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_codec.cuh	2026-12-29 00:58:11.243363217 +0000
+@@ -44,22 +44,35 @@
+ 
+ namespace ncx {
+ 
+-enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9, DC_MXS = 10, DC_MXD = 12, DC_MXS3 = 13, DC_MXD3 = 14 };
++enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9, DC_MXS = 10, DC_MXD = 12, DC_MXS3 = 13, DC_MXD3 = 14, DC_MXC = 15, DC_MXC3 = 16 };
+ // UE8M0 block scale: 2^(e-127); the pack defines e == 255 as 0 (not NaN / inf)
+ __device__ __forceinline__ float ue8m0_f(int e) { return e == 255 ? 0.0f : ldexpf(1.0f, e - 127); }
+-__host__ __device__ __forceinline__ bool is_mx(int code) { return code == DC_MX || code == DC_MXS || code == DC_MXD || code == DC_MXS3 || code == DC_MXD3; }
++__host__ __device__ __forceinline__ bool is_mx(int code) { return code == DC_MX || code == DC_MXS || code == DC_MXD || (code >= DC_MXS3 && code <= DC_MXC3); }
++__host__ __device__ __forceinline__ bool mx_cmp(int code) { return code == DC_MXC || code == DC_MXC3; }
++inline int g_w2_cmp = 0;  // NCX_MXSQ=6: every MXFP4 w2 is squeezed, some compacted -> the CMP kernel variants
+ __host__ __device__ __forceinline__ bool mx_dead(int code) { return code == DC_MXD || code == DC_MXD3; }
+ struct MxMat {
+     const uint8_t* m;
+     const uint8_t* sq;
+     int rows;
+     int fmt;  // 0 raw UE8M0 bytes, 1 C_MXFP4_SQ scales, 2 C_MXFP4_SQ3 scales
++    const uint8_t* cmap;  // C_MXFP4_SQC*: live bitmap (K/8 B) then u16 nibble offset per 8-column group; nullptr otherwise
++    uint32_t rb;          // row stride in bytes
+ };
+ __device__ __forceinline__ MxMat mx_mat(int code, const uint8_t* base, int rows, int K) {
+     MxMat r;
+-    r.fmt = code == DC_MX ? 0 : (code == DC_MXS3 || code == DC_MXD3) ? 2 : 1;
++    r.fmt = code == DC_MX ? 0 : (code == DC_MXS3 || code == DC_MXD3 || code == DC_MXC3) ? 2 : 1;
+     r.rows = rows;
+     r.m = base;
++    r.cmap = nullptr;
++    r.rb = (uint32_t)(K >> 1);
++    if (mx_cmp(code)) {
++        r.rb = reinterpret_cast<const uint32_t*>(base)[1];
++        r.cmap = base + 64;
++        r.m = base + mxc_hdr((uint32_t)K);
++        r.sq = r.m + (size_t)rows * r.rb;
++        return r;
++    }
+     if (mx_dead(code)) {
+         r.rows = (int)reinterpret_cast<const uint16_t*>(base + 512)[63] + __popcll(reinterpret_cast<const uint64_t*>(base)[63]);
+         r.m = base + MXD_MAP;
+@@ -77,16 +90,50 @@
+     if (M.fmt == 0) return (int)M.sq[(size_t)srow * (K >> 5) + blk];
+     return M.fmt == 1 ? mxsq_exp(M.sq, M.rows, K, srow, blk) : mxs3_exp(M.sq, M.rows, K, srow, blk);
+ }
++// PRMT selectors that put the n live bytes of a compacted 8-group back on the set bits of live mask m (dead positions take byte n, a zero)
++__host__ __device__ __forceinline__ uint32_t mxc_sel(uint32_t m) {
++    uint32_t n = 0, s = 0;
++    for (int k = 0; k < 8; ++k) n += (m >> k) & 1u;
++    uint32_t c = 0;
++    for (int k = 0; k < 8; ++k) {
++        s |= (((m >> k) & 1u) ? c : n) << (4 * k);
++        c += (m >> k) & 1u;
++    }
++    return s;
++}
++// the 8 nibbles of 8-column group g of a compacted row rp, at their original columns (dead columns 0); sel = mxc_sel(live mask of g)
++__device__ __forceinline__ uint32_t mxc_word(const uint8_t* rp, const uint8_t* cmap, int K, int g, uint32_t m, uint32_t sel) {
++    const uint32_t c0 = reinterpret_cast<const uint16_t*>(cmap + (K >> 3))[g];
++    const uint32_t* p = reinterpret_cast<const uint32_t*>(rp + ((c0 >> 1) & ~3u));
++    const uint64_t w = (uint64_t)p[0] | ((uint64_t)p[1] << 32);
++    const uint32_t n = __popc(m);
++    const uint32_t v = (uint32_t)(w >> ((c0 & 7u) * 4u)) & (n >= 8u ? 0xFFFFFFFFu : ((1u << (4u * n)) - 1u));
++    const uint32_t lo = v & 0x0F0F0F0Fu, hi = (v >> 4) & 0x0F0F0F0Fu;
++    const uint32_t b0 = __byte_perm(lo, hi, 0x5140), b1 = __byte_perm(lo, hi, 0x7362);
++    const uint32_t o0 = __byte_perm(b0, b1, sel & 0xFFFFu), o1 = __byte_perm(b0, b1, sel >> 16);
++    return __byte_perm(o0, o1, 0x6420) | (__byte_perm(o0, o1, 0x7531) << 4);
++}
++// weight word (8 nibbles) of compact row srow, 8-column group g; lut: shared mxc_sel table or nullptr
++__device__ __forceinline__ uint32_t mx_word(const MxMat& M, int K, int srow, int g, const uint32_t* lut) {
++    const uint8_t* rp = M.m + (size_t)srow * M.rb;
++    if (!M.cmap) return *reinterpret_cast<const uint32_t*>(rp + (size_t)g * 4);
++    const uint32_t m = M.cmap[g];
++    return mxc_word(rp, M.cmap, K, g, m, lut ? lut[m] : mxc_sel(m));
++}
+ __device__ __forceinline__ void mx_load_s(const MxMat& M, int K, int srow, int blk, int q, uint32_t& nib8, int& e) {
+     if (srow < 0) {
+         nib8 = 0u;
+         e = 127;
+         return;
+     }
+-    nib8 = *reinterpret_cast<const uint32_t*>(M.m + (size_t)srow * (K >> 1) + (size_t)blk * 16 + (size_t)q * 4);
++    nib8 = mx_word(M, K, srow, blk * 4 + q, nullptr);
+     e = mx_exp_of(M, K, srow, blk);
+ }
+ __device__ __forceinline__ void mx_load2(int code, const uint8_t* base, int rows, int K, int row, int blk, int q, uint32_t& nib8, int& e) {
++    if (mx_cmp(code)) {
++        mx_load_s(mx_mat(code, base, rows, K), K, row, blk, q, nib8, e);
++        return;
++    }
+     nib8 = *reinterpret_cast<const uint32_t*>(base + (size_t)row * (K >> 1) + (size_t)blk * 16 + (size_t)q * 4);
+     const uint8_t* sq = base + (size_t)rows * (K >> 1);
+     e = code == DC_MX ? (int)sq[(size_t)row * (K >> 5) + blk] : code == DC_MXS3 ? mxs3_exp(sq, rows, K, row, blk) : mxsq_exp(sq, rows, K, row, blk);
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp strata-v100-dc/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp	2026-12-28 22:51:57.960534625 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_cpu_expert.cpp	2026-12-29 00:44:58.250456822 +0000
+@@ -93,6 +93,16 @@
+ 
+ void rows_dot_scalar(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                      float* out) {
++    if (cpu_cmp(code)) {
++        thread_local std::vector<uint8_t> cb;
++        cb.resize((size_t)CMP_ROWS * (size_t)(K / 2 + K / 32));
++        for (int rr = 0; rr < nrows; rr += CMP_ROWS) {
++            const int nr = nrows - rr < CMP_ROWS ? nrows - rr : CMP_ROWS;
++            cmp_expand_rows(base, rows, K, code, r0 + rr, nr, cb.data());
++            rows_dot_scalar(T, DC_MX, cb.data(), nr, K, 0, nr, x, out + rr);
++        }
++        return;
++    }
+     for (int i = 0; i < nrows; ++i) {
+         const int r = r0 + i;
+         float acc = 0.f;
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp strata-v100-dc/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp	2026-12-28 22:51:57.978534641 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_cpu_expert_avx2.cpp	2026-12-29 00:44:58.299456878 +0000
+@@ -132,6 +132,16 @@
+ 
+ void rows_dot_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows, const float* x,
+                    float* out) {
++    if (cpu_cmp(code)) {
++        thread_local std::vector<uint8_t> cb;
++        cb.resize((size_t)CMP_ROWS * (size_t)(K / 2 + K / 32));
++        for (int rr = 0; rr < nrows; rr += CMP_ROWS) {
++            const int nr = nrows - rr < CMP_ROWS ? nrows - rr : CMP_ROWS;
++            cmp_expand_rows(base, rows, K, code, r0 + rr, nr, cb.data());
++            rows_dot_avx2(T, DC_MX, cb.data(), nr, K, 0, nr, x, out + rr);
++        }
++        return;
++    }
+     if ((code == DC_MX || cpu_sq(code)) && (K & 63) == 0 && K <= 8192) {
+         const size_t rb = (size_t)(K >> 1), sb = (size_t)(K >> 5);
+         const int nb = K >> 5;
+@@ -370,6 +380,19 @@
+ 
+ void rows_dot_m_avx2(const Tables& T, int code, const uint8_t* base, int rows, int K, int r0, int nrows,
+                      const float* const* xs, int M, float* const* outs) {
++    if (cpu_cmp(code)) {
++        thread_local std::vector<uint8_t> cb;
++        thread_local std::vector<float*> o2;
++        cb.resize((size_t)CMP_ROWS * (size_t)(K / 2 + K / 32));
++        o2.resize((size_t)M);
++        for (int rr = 0; rr < nrows; rr += CMP_ROWS) {
++            const int nr = nrows - rr < CMP_ROWS ? nrows - rr : CMP_ROWS;
++            cmp_expand_rows(base, rows, K, code, r0 + rr, nr, cb.data());
++            for (int m = 0; m < M; ++m) o2[(size_t)m] = outs[m] + rr;
++            rows_dot_m_avx2(T, DC_MX, cb.data(), nr, K, 0, nr, xs, M, o2.data());
++        }
++        return;
++    }
+     if (code >= 32 && code <= 40 && (K & 255) == 0 && K <= 8192) {
+         rows_dot_iq_m_avx2(code, base, K, r0, nrows, xs, M, outs);
+         return;
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp strata-v100-dc/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp	2026-12-28 22:51:57.997534657 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_cpu_expert_impl.hpp	2026-12-29 00:44:58.270456845 +0000
+@@ -3,16 +3,60 @@
+ #include <cstdint>
+ #include <cstring>
+ #include "ncx_mxsq.hpp"
++#if defined(__x86_64__)
++#include <immintrin.h>
++#endif
+ 
+ namespace ncx::cpux {
+ 
+-enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9, DC_MXS = 10, DC_MXD = 12, DC_MXS3 = 13, DC_MXD3 = 14 };
++enum : int { DC_S3 = 3, DC_S4 = 4, DC_S6 = 6, DC_E8P = 7, DC_S8 = 8, DC_MX = 9, DC_MXS = 10, DC_MXD = 12, DC_MXS3 = 13, DC_MXD3 = 14, DC_MXC = 15, DC_MXC3 = 16 };
+ inline bool cpu_sq(int code) { return code == DC_MXS || code == DC_MXS3; }
++inline bool cpu_cmp(int code) { return code == DC_MXC || code == DC_MXC3; }
++constexpr int CMP_ROWS = 32;
+ inline void sq_expand(int code, const uint8_t* sq, int R, int K, int r0, int n, uint8_t* out) {
+     if (code == DC_MXS3) mxs3_expand_rows(sq, R, K, r0, n, out);
+     else mxsq_expand_rows(sq, R, K, r0, n, out);
+ }
+ 
++// compacted w2 (C_MXFP4_SQC*) rows r0 .. r0+n-1 -> a raw MXFP4 block: n rows of K/2 nibble bytes (dead columns 0), then n x K/32 exponents
++#if defined(__x86_64__)
++__attribute__((target("bmi2")))
++#endif
++inline void cmp_expand_rows(const uint8_t* base, int rows, int K, int code, int r0, int n, uint8_t* out) {
++    static const struct NibMask {
++        uint32_t v[256];
++        NibMask() {
++            for (int m = 0; m < 256; ++m) {
++                v[m] = 0;
++                for (int k = 0; k < 8; ++k) if ((m >> k) & 1) v[m] |= 0xFu << (4 * k);
++            }
++        }
++    } nm;
++    uint32_t rb;
++    std::memcpy(&rb, base + 4, 4);
++    const uint8_t* bmap = base + 64;
++    const uint16_t* qo = reinterpret_cast<const uint16_t*>(base + 64 + K / 8);
++    const uint8_t* rowsb = base + mxc_hdr((uint32_t)K);
++    for (int i = 0; i < n; ++i) {
++        const uint8_t* rp = rowsb + (size_t)(r0 + i) * rb;
++        uint32_t* o = reinterpret_cast<uint32_t*>(out + (size_t)i * (K / 2));
++        for (int g = 0; g < K / 8; ++g) {
++            const uint32_t c0 = qo[g], mk = bmap[g];
++            uint64_t w;
++            std::memcpy(&w, rp + (c0 >> 1), 8);
++            const uint32_t v = (uint32_t)(w >> ((c0 & 1u) * 4u));
++#if defined(__x86_64__)
++            o[g] = mk == 0xFFu ? v : _pdep_u32(v, nm.v[mk]);
++#else
++            uint32_t r = 0, src = v;
++            for (int k = 0; k < 8; ++k) if ((mk >> k) & 1u) { r |= (src & 15u) << (4 * k); src >>= 4; }
++            o[g] = r;
++#endif
++        }
++    }
++    sq_expand(code == DC_MXC3 ? DC_MXS3 : DC_MXS, rowsb + (size_t)rows * rb, rows, K, r0, n, out + (size_t)n * (K / 2));
++}
++
+ struct MxdView {
+     const uint64_t* bm;
+     const uint16_t* pf;
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_kernels.cu strata-v100-dc/engine/src/nemochonk/ncx/ncx_kernels.cu
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_kernels.cu	2026-12-25 17:06:34.000219157 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_kernels.cu	2026-12-29 00:58:11.403363400 +0000
+@@ -691,6 +691,7 @@
+ #endif
+ }
+ void set_expert_rows(int t) { g_cur_T = t; }
++void set_w2_cmp(bool on) { g_w2_cmp = on ? 1 : 0; }
+ void set_expert_shapes(int w1r, int w2p, int int8) { g_w1r = w1r; g_w2p = w2p; g_expert_int8 = int8; }
+ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st) {
+     sc.z = z;  // the latent transform now happens inside the w1 kernel (no separate launch)
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_kernels.hpp strata-v100-dc/engine/src/nemochonk/ncx/ncx_kernels.hpp
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_kernels.hpp	2026-12-25 17:06:34.036219135 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_kernels.hpp	2026-12-29 00:58:11.375363368 +0000
+@@ -42,6 +42,7 @@
+ void set_grouped_i8(int mode);  // sp-pp: 0 TF32 grouped experts, 1 / 2 INT8 mma grouped experts (ncx_expert_grouped_i8.inc)
+ void set_grouped_f16(bool on);  // sp-pp-old: FP16 wmma grouped experts (sm_70 / sm_75)
+ void set_bw_experts(bool on);  // sp-pp-bw: sm_120 block-scaled MXFP4 MMA experts for the grouped prefill path (no-op elsewhere)
++void set_w2_cmp(bool on);
+ void set_expert_rows(int t);  // rows of the forward call about to launch experts (grouped TF32 path: only chunks of >= 32 rows)
+ void launch_expert_prep(const __nv_bfloat16* z, int T, ExpertScratch& sc, cudaStream_t st);
+ void launch_expert_pairs(const ExpDesc* tab, const int* d_ids, const int* d_pairs, int np, int K10, float clamp_scale,
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_main.cu strata-v100-dc/engine/src/nemochonk/ncx/ncx_main.cu
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_main.cu	2026-12-28 22:51:58.269676003 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_main.cu	2026-12-29 00:58:11.568363588 +0000
+@@ -1695,13 +1695,15 @@
+         if (const char* sqe = std::getenv("NCX_MXSQ"); sqe && std::atoi(sqe) != 0 && !pack.is_gguf) {
+             const char* ci8 = std::getenv("NCX_CPU_INT8");
+             const int m = std::atoi(sqe);
+-            const int mode = (m == 3 || m == 4 || m == 5) ? m : 1;  // 1 scale squeeze, 3 + dead neurons dropped, 4 squeeze v3, 5 v3 + dead
++            const int mode = (m >= 3 && m <= 6) ? m : 1;  // 1 scale squeeze, 3 + dead neurons dropped, 4 squeeze v3, 5 v3 + dead, 6 + dead w2 columns
+             if (arch.cls != ncx::ArchClass::VOLTA || acfg.grouped_dp4a || acfg.bw_experts || __builtin_cpu_supports("avx512f") ||
+                 (ci8 && std::atoi(ci8) != 0)) {
+                 std::fprintf(stderr, "[ncx] NCX_MXSQ ignored: needs a Volta GPU on the FP16 grouped path and float AVX2 CPU experts\n");
+             } else if (!pack.squeeze_mx(8, mode, err)) {
+                 std::fprintf(stderr, "[ncx] NCX_MXSQ: %s\n", err.c_str());
+                 return false;
++            } else {
++                ncx::set_w2_cmp(pack.mx_w2cmp);
+             }
+         }
+         const double plan_base_gib = std::min((double)tb0, (double)fb0 + 0.78 * 1073741824.0) / 1073741824.0;
+@@ -2239,8 +2241,8 @@
+         // checkpoint experts (stage3_qat_summary.mxfp4_slabs_bit_exact_untouched) and the pack's Python reference
+         // never applies FWHT to them: only the S*_K / S2_E8P sides are rotated.
+         uint16_t fl = x.flags;
+-        if (x.c1 >= ncx::C_MXFP4 && x.c1 <= ncx::C_MXFP4_SQD3) fl &= (uint16_t)~1u;
+-        if (x.c2 >= ncx::C_MXFP4 && x.c2 <= ncx::C_MXFP4_SQD3) fl &= (uint16_t)~2u;
++        if (x.c1 >= ncx::C_MXFP4 && x.c1 <= ncx::C_MXFP4_SQC3) fl &= (uint16_t)~1u;
++        if (x.c2 >= ncx::C_MXFP4 && x.c2 <= ncx::C_MXFP4_SQC3) fl &= (uint16_t)~2u;
+         return fl;
+     };
+     for (size_t i = 0; i < total_experts; ++i) {
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_mxsq.hpp strata-v100-dc/engine/src/nemochonk/ncx/ncx_mxsq.hpp
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_mxsq.hpp	2026-12-28 22:51:58.038534693 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_mxsq.hpp	2026-12-29 00:44:58.122456676 +0000
+@@ -284,4 +284,66 @@
+     return mxd_w1_bytes(n, nw);
+ }
+ 
++// C_MXFP4_SQC / C_MXFP4_SQC3 (w2 only): the dead columns of the expert (its w1 dead-drop map) removed from every row. Columns stay in their
++// 32-column blocks, so every block keeps its scale and the rows keep one length: [u32 nlive][u32 row bytes][pad 64][live bitmap K/8 B]
++// [u16 nibble offset of each 8-column group within a row, K/8][R rows][C_MXFP4_SQ or _SQ3 scales of the R x K/32 blocks]
++NCX_MXSQ_FN uint32_t mxc_hdr(uint32_t K) { return 64u + 3u * (K >> 3); }
++NCX_MXSQ_FN uint32_t mxc_row_bytes(uint32_t nlive) { return ((nlive + 7u) >> 3) * 4u; }
++
++inline uint32_t mxc_pack_w2(const uint8_t* w2, int R, int K, const uint64_t* bm, uint8_t* dst, bool v3, bool* used_v3) {
++    const int G = K >> 3;
++    uint32_t nl = 0;
++    for (int w = 0; w < K / 64; ++w) nl += (uint32_t)__builtin_popcountll(bm[w]);
++    const uint32_t rb = mxc_row_bytes(nl), hdr = mxc_hdr((uint32_t)K);
++    std::memset(dst, 0, hdr + (size_t)R * rb);
++    std::memcpy(dst, &nl, 4);
++    std::memcpy(dst + 4, &rb, 4);
++    std::memcpy(dst + 64, bm, (size_t)K / 8);
++    uint16_t* qo = reinterpret_cast<uint16_t*>(dst + 64 + K / 8);
++    uint32_t c = 0;
++    for (int g = 0; g < G; ++g) {
++        qo[g] = (uint16_t)c;
++        c += (uint32_t)__builtin_popcount((uint32_t)((bm[g >> 3] >> (8 * (g & 7))) & 0xFFu));
++    }
++    for (int r = 0; r < R; ++r) {
++        const uint8_t* src = w2 + (size_t)r * (K / 2);
++        uint8_t* row = dst + hdr + (size_t)r * rb;
++        uint32_t k = 0;
++        for (int col = 0; col < K; ++col) {
++            if (!((bm[col >> 6] >> (col & 63)) & 1ull)) continue;
++            const uint8_t nib = (uint8_t)((src[col >> 1] >> (4 * (col & 1))) & 15u);
++            row[k >> 1] |= (uint8_t)(nib << (4 * (k & 1)));
++            ++k;
++        }
++    }
++    uint8_t* sq = dst + hdr + (size_t)R * rb;
++    const uint8_t* sc = w2 + (size_t)R * (K / 2);
++    uint32_t n2, n3;
++    if (v3 && mxs3_plan(sc, R, K, &n2, &n3)) {
++        *used_v3 = true;
++        return hdr + (uint32_t)R * rb + mxs3_pack(sc, R, K, sq);
++    }
++    *used_v3 = false;
++    const uint32_t nw = mxsq_pack(sc, R, K, sq);
++    return hdr + (uint32_t)R * rb + mxsq_scale_bytes((uint32_t)R, (uint32_t)K, nw);
++}
++
++inline void mxc_expand_rows(const uint8_t* m, int K, int r0, int n, uint8_t* out) {
++    const uint64_t* bm = reinterpret_cast<const uint64_t*>(m + 64);
++    uint32_t rb;
++    std::memcpy(&rb, m + 4, 4);
++    const uint8_t* rows = m + mxc_hdr((uint32_t)K);
++    for (int i = 0; i < n; ++i) {
++        const uint8_t* row = rows + (size_t)(r0 + i) * rb;
++        uint8_t* o = out + (size_t)i * (K / 2);
++        std::memset(o, 0, (size_t)K / 2);
++        uint32_t k = 0;
++        for (int col = 0; col < K; ++col) {
++            if (!((bm[col >> 6] >> (col & 63)) & 1ull)) continue;
++            o[col >> 1] |= (uint8_t)(((row[k >> 1] >> (4 * (k & 1))) & 15u) << (4 * (col & 1)));
++            ++k;
++        }
++    }
++}
++
+ }  // namespace ncx
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh strata-v100-dc/engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh	2026-12-28 22:51:58.063534714 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_oldtc_experts.cuh	2026-12-29 00:58:11.333363320 +0000
+@@ -222,6 +222,7 @@
+ }
+ 
+ // W2: y[p][r] = dot(row r of w2 (768 x 4096), a_p), a from k_expert_act (FP32); grid (768 / 64, work items), 128 threads
++template <bool CMP>
+ __global__ void __launch_bounds__(128) k_expert_w2_h(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                      const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                      const float* __restrict__ abuf, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+@@ -247,6 +248,11 @@
+     wmma::fill_fragment(acc[1], 0.f);
+     // MXFP4 (any scale layout): rr[i].a = weight word, rr[i].b = compact row; the exponents of a tile (64 rows x 4 blocks) are decoded once into s_e
+     __shared__ __align__(16) uint8_t s_e[512];
++    __shared__ uint32_t clut[CMP ? 256 : 1];
++    if constexpr (CMP) {
++        for (int i = threadIdx.x; i < 256; i += blockDim.x) clut[i] = mxc_sel((uint32_t)i);
++        __syncthreads();
++    }
+     const int code = d.c2;
+     const bool mx = is_mx(code);
+     MxMat M{};
+@@ -260,7 +266,7 @@
+         for (int i = 0; i < 8; ++i) {
+             const int s = mx_srow(code, base, rowblk + rb + 8 * i);
+             rr[i].b = (uint32_t)s;
+-            rr[i].a = s < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)s * (COLS / 2) + uu * 4);
++            rr[i].a = s < 0 ? 0u : CMP ? mx_word(M, COLS, s, uu, clut) : *reinterpret_cast<const uint32_t*>(M.m + (size_t)s * (COLS / 2) + uu * 4);
+         }
+         #pragma unroll
+         for (int j = 0; j < 2; ++j) s_e[2 * tid + j] = (uint8_t)mx_e_val(mx_e_byte(esrc, edsc, 2 * (tid & 1) + j), edsc, 2 * (tid & 1) + j);
+@@ -306,7 +312,7 @@
+                 #pragma unroll
+                 for (int i = 0; i < 8; ++i) {
+                     const int s = (int)rr[i].b;
+-                    rr[i].a = s < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)s * (COLS / 2) + (kt + 1) * 64 + uu * 4);
++                    rr[i].a = s < 0 ? 0u : CMP ? mx_word(M, COLS, s, (kt + 1) * 16 + uu, clut) : *reinterpret_cast<const uint32_t*>(M.m + (size_t)s * (COLS / 2) + (kt + 1) * 64 + uu * 4);
+                 }
+                 s_e[((kt + 1) & 1) * 256 + 2 * tid] = (uint8_t)mx_e_val(eb0, edsc, bn);
+                 s_e[((kt + 1) & 1) * 256 + 2 * tid + 1] = (uint8_t)mx_e_val(eb1, edsc, bn + 1);
+@@ -426,9 +432,9 @@
+ using Acc = wmma::fragment<wmma::accumulator, 16, 16, 16, float>;
+ 
+ // one block computes out[pair][rowblk .. rowblk+127] = W[rows] . x[pair] for the <= 64 pairs of a work item; returns the accumulators
+-template <int ROWS, int COLS, typename LoadA>
++template <int ROWS, int COLS, bool CMP, typename LoadA>
+ __device__ __forceinline__ void item_mma(int code, const uint8_t* base, const uint8_t* __restrict__ e8p, int rowblk, int cnt, __half* sA, __half* sB,
+-                                         uint8_t* s_e, LoadA load_a, Acc (&acc)[4]) {
++                                         uint8_t* s_e, const uint32_t* clut, LoadA load_a, Acc (&acc)[4]) {
+     const int tid = threadIdx.x, warp = tid >> 5;
+     const int u = tid & 7, rb = tid >> 3;
+     #pragma unroll
+@@ -459,7 +465,7 @@
+         #pragma unroll
+         for (int i = 0; i < 4; ++i) {
+             sr[i] = mx_srow(code, base, rowblk + rb + 32 * i);
+-            wa[i] = sr[i] < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)sr[i] * (COLS / 2) + u * 4);
++            wa[i] = sr[i] < 0 ? 0u : CMP ? mx_word(M, COLS, sr[i], u, clut) : *reinterpret_cast<const uint32_t*>(M.m + (size_t)sr[i] * (COLS / 2) + u * 4);
+         }
+         s_e[tid] = (uint8_t)mx_e_val(mx_e_byte(esrc, edsc, tid & 1), edsc, tid & 1);
+         #pragma unroll 1
+@@ -482,7 +488,8 @@
+             load_a(kt);
+             if (kt + 1 < COLS / KT) {
+                 #pragma unroll
+-                for (int i = 0; i < 4; ++i) wa[i] = sr[i] < 0 ? 0u : *reinterpret_cast<const uint32_t*>(M.m + (size_t)sr[i] * (COLS / 2) + (kt + 1) * 32 + u * 4);
++                for (int i = 0; i < 4; ++i)
++                    wa[i] = sr[i] < 0 ? 0u : CMP ? mx_word(M, COLS, sr[i], (kt + 1) * 8 + u, clut) : *reinterpret_cast<const uint32_t*>(M.m + (size_t)sr[i] * (COLS / 2) + (kt + 1) * 32 + u * 4);
+                 s_e[((kt + 1) & 1) * 256 + tid] = (uint8_t)mx_e_val(eb, edsc, bn);
+             }
+             __syncthreads();
+@@ -560,7 +567,7 @@
+             rows[threadIdx.x] = zsrc + (size_t)(p / K10) * COLS;
+         }
+         Acc acc[4];
+-        item_mma<ROWS, COLS>(d.c1, d.base, e8p, rowblk, cnt, sA, sB, s_e, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
++        item_mma<ROWS, COLS, false>(d.c1, d.base, e8p, rowblk, cnt, sA, sB, s_e, nullptr, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
+         const bool fw = (d.flags & 2) != 0;
+         #pragma unroll
+         for (int hh = 0; hh < 2; ++hh) {
+@@ -591,6 +598,7 @@
+ #endif
+ }
+ 
++template <bool CMP>
+ __global__ void __launch_bounds__(256, 3) k_expert_w2_h2(const ExpDesc* __restrict__ tab, const int* __restrict__ order, const int* __restrict__ wl_e,
+                                                          const int* __restrict__ wl_s, const int* __restrict__ wl_c, const int* __restrict__ ng,
+                                                          const __half* __restrict__ a16, const uint8_t* __restrict__ e8p, float* __restrict__ y) {
+@@ -606,6 +614,11 @@
+     __shared__ const __half* rows[MP];
+     __shared__ int pid[MP];
+     __shared__ __align__(16) uint8_t s_e[512];
++    __shared__ uint32_t clut[CMP ? 256 : 1];
++    if constexpr (CMP) {
++        for (int i = threadIdx.x; i < 256; i += blockDim.x) clut[i] = mxc_sel((uint32_t)i);
++        __syncthreads();
++    }
+     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+     const int rowblk = blockIdx.x * BROWS;
+     const int n_items = *ng;
+@@ -619,7 +632,7 @@
+             rows[threadIdx.x] = a16 + (size_t)p * COLS;
+         }
+         Acc acc[4];
+-        item_mma<ROWS, COLS>(d.c2, d.base + d.w2off, e8p, rowblk, cnt, sA, sB, s_e, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
++        item_mma<ROWS, COLS, CMP>(d.c2, d.base + d.w2off, e8p, rowblk, cnt, sA, sB, s_e, clut, [&](int kt) { load_a_tile(sA, rows, cnt, kt * KT); }, acc);
+         #pragma unroll
+         for (int hh = 0; hh < 2; ++hh) {
+             if (hh * 32 < cnt) {
+@@ -684,7 +697,8 @@
+     }
+     if (!g_grouped_h_attr) {
+         cudaFuncSetAttribute(k_expert_w1_h, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)oldtc::SMEM_TOTAL);
+-        cudaFuncSetAttribute(k_expert_w2_h, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)oldtc::SMEM_TOTAL);
++        cudaFuncSetAttribute(k_expert_w2_h<false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)oldtc::SMEM_TOTAL);
++        cudaFuncSetAttribute(k_expert_w2_h<true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)oldtc::SMEM_TOTAL);
+         g_grouped_h_attr = true;
+     }
+     if (peer_oldtc) {
+@@ -718,7 +732,8 @@
+         k_expert_w1_h2<<<dim3(4096 / oldtc2::BROWS, gy1), 256, oldtc2::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, zp16, zf16, e8p, K10,
+                                                                                          clamp_scale, a16);
+         if (g_probe) g_probe("x_w1");
+-        k_expert_w2_h2<<<dim3(768 / oldtc2::BROWS, gy2), 256, oldtc2::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, a16, e8p, sc.y);
++        if (g_w2_cmp) k_expert_w2_h2<true><<<dim3(768 / oldtc2::BROWS, gy2), 256, oldtc2::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, a16, e8p, sc.y);
++        else k_expert_w2_h2<false><<<dim3(768 / oldtc2::BROWS, gy2), 256, oldtc2::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, a16, e8p, sc.y);
+         if (g_probe) g_probe("x_w2");
+         return true;
+     }
+@@ -730,7 +745,8 @@
+         const int chunk = std::min(65535, np - p0);
+         k_expert_act<<<dim3(4096 / 128, chunk), 128, 0, st>>>(tab, d_ids, d_pairs, sc.h, clamp_scale, sc.a, 0, p0);
+     }
+-    k_expert_w2_h<<<dim3(768 / oldtc::BROWS, need2), 128, oldtc::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, sc.a, e8p, sc.y);
++    if (g_w2_cmp) k_expert_w2_h<true><<<dim3(768 / oldtc::BROWS, need2), 128, oldtc::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, sc.a, e8p, sc.y);
++    else k_expert_w2_h<false><<<dim3(768 / oldtc::BROWS, need2), 128, oldtc::SMEM_TOTAL, st>>>(tab, g_gsh.order, wl_e, wl_s, wl_c, g_gsh.ng, sc.a, e8p, sc.y);
+     if (g_probe) g_probe("x_w2");
+     return true;
+ }
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_pack.cpp strata-v100-dc/engine/src/nemochonk/ncx/ncx_pack.cpp
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_pack.cpp	2026-12-28 23:30:03.994578949 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_pack.cpp	2026-12-29 00:58:11.532363547 +0000
+@@ -309,6 +309,7 @@
+                     after += x.bytes;
+                 }
+                 mx_squeezed = n_sq > 0;
++                mx_w2cmp = mode == 6;
+                 std::fprintf(stderr, "[ncx] MXFP4 scale squeeze (mode %d, from %s): %llu matrices, experts %.2f -> %.2f GiB\n", mode, cpath.c_str(),
+                              (unsigned long long)n_sq, before / 1073741824.0, after / 1073741824.0);
+                 return true;
+@@ -318,7 +319,7 @@
+ #endif
+     std::atomic<size_t> next{0};
+     std::atomic<bool> ok{true};
+-    std::atomic<uint64_t> n_mx{0}, n_sq{0}, before{0}, after{0}, n_dead{0}, n_dexp{0};
++    std::atomic<uint64_t> n_mx{0}, n_sq{0}, before{0}, after{0}, n_dead{0}, n_dexp{0}, n_cexp{0};
+     std::vector<std::thread> th;
+     for (int t = 0; t < std::max(1, threads); ++t)
+         th.emplace_back([&]() {
+@@ -332,7 +333,7 @@
+                 if (x.bytes == 0 || (x.c1 != C_MXFP4 && x.c2 != C_MXFP4)) { after += x.bytes; continue; }
+                 uint32_t w1b = x.w2off, w2b = x.bytes - x.w2off;
+                 uint8_t sq = 0, c1n = 0, c2n = 0;
+-                const bool v3 = mode == 4 || mode == 5, dmode = mode == 3 || mode == 5;
++                const bool v3 = mode == 4 || mode == 5 || mode == 6, dmode = mode == 3 || mode == 5 || mode == 6;
+                 auto mx_size = [&](const uint8_t* sc, int R, int K, uint8_t* code) {
+                     uint32_t n2, n3;
+                     if (v3 && mxs3_plan(sc, R, K, &n2, &n3)) {
+@@ -344,10 +345,12 @@
+                     return mxsq_scale_bytes((uint32_t)R, (uint32_t)K, nw);
+                 };
+                 bool dead = false;
++                int nlive = 4096;
+                 if (dmode && x.c1 == C_MXFP4 && x.c2 == C_MXFP4) {
+                     w2nib.resize(MXSQ_NIB);
+                     if (!pread_all(w2nib.data(), x.off + x.w2off, MXSQ_NIB)) { ok = false; break; }
+                     const int nl = mxd_live_map(w2nib.data(), bm);
++                    nlive = nl;
+                     if (nl < 4096) {
+                         w1buf.resize(x.w2off);
+                         if (!pread_all(w1buf.data(), x.off, x.w2off)) { ok = false; break; }
+@@ -377,8 +380,13 @@
+                     ++n_mx;
+                     if (!pread_all(s.data(), x.off + x.w2off + MXSQ_NIB, 768 * 128)) { ok = false; break; }
+                     uint8_t cc;
+-                    const uint32_t b = MXSQ_NIB + mx_size(s.data(), 768, 4096, &cc);
+-                    if (b < w2b) { w2b = b; sq |= 2; c2n = cc; }
++                    const uint32_t sb = mx_size(s.data(), 768, 4096, &cc);
++                    const uint32_t b = MXSQ_NIB + sb;
++                    if (b < w2b || mode == 6) { w2b = b; sq |= 2; c2n = cc; }
++                    if (mode == 6 && nlive < 4096) {
++                        const uint32_t bc = mxc_hdr(4096) + 768u * mxc_row_bytes((uint32_t)nlive) + sb;
++                        if (bc < w2b) { w2b = bc; sq |= 2; c2n = cc == C_MXFP4_SQ3 ? (uint8_t)C_MXFP4_SQC3 : (uint8_t)C_MXFP4_SQC; ++n_cexp; }
++                    }
+                 }
+                 if (sq) {
+                     n_sq += (sq & 1) + (sq >> 1);
+@@ -398,6 +406,7 @@
+     for (auto& t : th) t.join();
+     if (!ok) { err = "expert scale read failed"; return false; }
+     mx_squeezed = n_sq > 0;
++    mx_w2cmp = mode == 6;
+ #if defined(__linux__)
+     if (cacheable) {
+         std::vector<MxsqRec> rec(experts.size());
+@@ -413,8 +422,9 @@
+     std::fprintf(stderr, "[ncx] MXFP4 scale squeeze: %llu of %llu matrices, experts %.2f -> %.2f GiB (%.1fs)\n", (unsigned long long)n_sq.load(),
+                  (unsigned long long)n_mx.load(), before.load() / 1073741824.0, after.load() / 1073741824.0,
+                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+-    if (mode == 3 || mode == 5)
++    if (mode == 3 || mode == 5 || mode == 6)
+         std::fprintf(stderr, "[ncx] dead neurons (all-zero w2 column) dropped from w1: %llu in %llu experts\n", (unsigned long long)n_dead.load(), (unsigned long long)n_dexp.load());
++    if (mode == 6) std::fprintf(stderr, "[ncx] ... and their w2 columns removed in %llu experts\n", (unsigned long long)n_cexp.load());
+     return true;
+ }
+ 
+@@ -440,7 +450,12 @@
+         }
+         uint8_t* d2 = d + x.w2off;
+         const uint8_t* r2 = raw.data() + x.fw2off;
+-        if (x.c2 == C_MXFP4_SQ3) {
++        if (x.c2 == C_MXFP4_SQC || x.c2 == C_MXFP4_SQC3) {
++            uint64_t bm[64];
++            mxd_live_map(r2, bm);
++            bool v3 = false;
++            if (x.w2off + mxc_pack_w2(r2, 768, 4096, bm, d2, x.c2 == C_MXFP4_SQC3, &v3) != x.bytes || v3 != (x.c2 == C_MXFP4_SQC3)) return false;
++        } else if (x.c2 == C_MXFP4_SQ3) {
+             std::memcpy(d2, r2, MXSQ_NIB);
+             if (x.w2off + MXSQ_NIB + mxs3_pack(r2 + MXSQ_NIB, 768, 4096, d2 + MXSQ_NIB) != x.bytes) return false;
+         } else if (x.sq & 2) {
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_pack.hpp strata-v100-dc/engine/src/nemochonk/ncx/ncx_pack.hpp
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_pack.hpp	2026-12-28 22:51:58.109534754 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_pack.hpp	2026-12-29 00:58:11.461363466 +0000
+@@ -41,7 +41,7 @@
+ bool json_parse(const char* s, size_t n, Json& out, std::string& err);
+ 
+ enum Code : int {
+-    C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9, C_MXFP4_SQ = 10, C_MXFP4_SQD = 12, C_MXFP4_SQ3 = 13, C_MXFP4_SQD3 = 14,
++    C_S2_K = 2, C_S3_K = 3, C_S4_K = 4, C_S5_K = 5, C_S6_K = 6, C_S2_E8P = 7, C_S8_K = 8, C_MXFP4 = 9, C_MXFP4_SQ = 10, C_MXFP4_SQD = 12, C_MXFP4_SQ3 = 13, C_MXFP4_SQD3 = 14, C_MXFP4_SQC = 15, C_MXFP4_SQC3 = 16,
+     C_BF16 = 16, C_F32 = 17, C_I32 = 18, C_I16 = 19, C_U16 = 20, C_U8 = 21,
+     C_IQ1_S = 31, C_IQ1_M = 32, C_IQ2_XXS = 33, C_IQ2_XS = 34, C_IQ2_S = 35,
+     C_IQ3_XXS = 36, C_IQ3_S = 37, C_IQ4_XS = 38, C_Q4_K = 39, C_Q8_0 = 40,
+@@ -129,6 +129,7 @@
+     const uint8_t* s5_blob = nullptr;  // base of the Section 5 binary blob
+     uint64_t s5_x_off = 0;
+     bool mx_squeezed = false;
++    bool mx_w2cmp = false;  // mode 6: every MXFP4 w2 squeezed (compacted where it has dead columns)
+ 
+     bool open(const std::string& p, std::string& err);
+     bool squeeze_mx(int threads, int mode, std::string& err);
+diff -ruN strata-v100-62/engine/src/nemochonk/ncx/ncx_sm86_experts.cuh strata-v100-dc/engine/src/nemochonk/ncx/ncx_sm86_experts.cuh
+--- strata-v100-62/engine/src/nemochonk/ncx/ncx_sm86_experts.cuh	2026-12-28 22:51:58.129534771 +0000
++++ strata-v100-dc/engine/src/nemochonk/ncx/ncx_sm86_experts.cuh	2026-12-29 01:10:15.386211821 +0000
+@@ -126,6 +126,18 @@
+     return fs * (C == DC_S3 ? 0.5f * r.eff : r.eff);
+ }
+ template <bool X16>
++__device__ __forceinline__ float mx_val_i8(int m0, int m1, int2 xh, int2 xl, uint32_t e) {
++    int s = __dp4a(m0, xh.x, 0x4B400000);
++    s = __dp4a(m1, xh.y, s);
++    float fs = __uint_as_float((uint32_t)s) - 12582912.0f;
++    if constexpr (X16) {
++        int t = __dp4a(m0, xl.x, 0x4B400000);
++        t = __dp4a(m1, xl.y, t);
++        fs = fmaf(fs, 256.0f, __uint_as_float((uint32_t)t) - 12582912.0f);
++    }
++    return fs * (e == 255u ? 0.f : 0.5f * __uint_as_float(e << 23));
++}
++template <bool X16>
+ __device__ __forceinline__ float mx_val(uint32_t w, int2 xh, int2 xl, uint32_t e) {
+     const int m0 = mx4_i8(w), m1 = mx4_i8(w >> 16);
+     int s = __dp4a(m0, xh.x, 0x4B400000);
+@@ -430,6 +442,22 @@
+         #pragma unroll
+         for (int u = 0; u < 8; ++u) wv[j][u] = *reinterpret_cast<const uint32_t*>(base + (size_t)(r0 + j) * 2048 + (i0 + u) * 128 + lane * 4);
+ }
++// compacted w2 (dead columns removed): per 8-column group, its live nibbles (contiguous in the row, masked to the live count)
++template <int RW>
++__device__ __forceinline__ void w2_cmp_v(const MxMat& M, int r0, int lane, int i0, uint32_t (&wv)[RW][8]) {
++    const uint16_t* qo = reinterpret_cast<const uint16_t*>(M.cmap + 512);
++    #pragma unroll
++    for (int u = 0; u < 8; ++u) {
++        const int g = (i0 + u) * 32 + lane;
++        const uint32_t c0 = qo[g], n = __popc((uint32_t)M.cmap[g]);
++        const uint32_t msk = n >= 8u ? 0xFFFFFFFFu : ((1u << (4u * n)) - 1u);
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) {
++            const uint32_t* q = reinterpret_cast<const uint32_t*>(M.m + (size_t)(r0 + j) * M.rb + ((c0 >> 1) & ~3u));
++            wv[j][u] = __funnelshift_r(q[0], q[1], (c0 & 7u) * 4u) & msk;
++        }
++    }
++}
+ template <int RW, bool X16>
+ __device__ __forceinline__ void w2_mx_mul(int i0, int lane, const int8_t* xq, const int8_t* xr, const float* xsc, const uint32_t (&wv)[RW][8],
+                                           const uint32_t (&ev)[RW][8], float (&acc)[RW]) {
+@@ -459,7 +487,28 @@
+     }
+ }
+ 
++// compacted w2: the int8 bytes of the live nibbles are moved back onto their columns (dead columns 0), then the same dp4a chain
+ template <int RW, bool X16>
++__device__ __forceinline__ void w2_cmp_mul(const uint8_t* cmap, int i0, int lane, const int8_t* xq, const int8_t* xr, const float* xsc,
++                                           const uint32_t (&wv)[RW][8], const uint8_t* se, const uint32_t* lut, float (&acc)[RW]) {
++    #pragma unroll
++    for (int u = 0; u < 8; ++u) {
++        const int it = i0 + u;
++        const int2 xh = *reinterpret_cast<const int2*>(xq + it * 256 + lane * 8);
++        int2 xlo = make_int2(0, 0);
++        if constexpr (X16) xlo = *reinterpret_cast<const int2*>(xr + it * 256 + lane * 8);
++        const float xl = xsc[it * 2 + (lane >> 4)];
++        const uint32_t sel = lut[cmap[it * 32 + lane]];
++        #pragma unroll
++        for (int j = 0; j < RW; ++j) {
++            const uint32_t a = (uint32_t)mx4_i8(wv[j][u]), b = (uint32_t)mx4_i8(wv[j][u] >> 16);
++            const int m0 = (int)__byte_perm(a, b, sel & 0xFFFFu), m1 = (int)__byte_perm(a, b, sel >> 16);
++            acc[j] = fmaf(mx_val_i8<X16>(m0, m1, xh, xlo, se[j * 128 + it * 8 + (lane >> 2)]), xl, acc[j]);
++        }
++    }
++}
++
++template <int RW, bool X16, bool CMP>
+ __global__ void __launch_bounds__(256) k_w2q(const ExpDesc* __restrict__ tab, const int* __restrict__ ids, const int* __restrict__ pl,
+                                              const int8_t* __restrict__ aq, const float* __restrict__ asc, const uint8_t* __restrict__ e8p,
+                                              float* __restrict__ y, int p_off = 0) {
+@@ -480,13 +529,16 @@
+     const uint8_t* base = d.base + d.w2off;
+     const int r0 = blockIdx.x * (8 * RW) + warp * RW;
+     // sp-micro: MXFP4 words of the first half of the rows are requested before the activation is staged and the barrier is passed
+-    const bool mx = is_mx(code), raw = code == DC_MX;
++    const bool mx = is_mx(code), raw = !CMP && code == DC_MX, cmp = CMP && mx_cmp(code);
++    if (cmp) lut[threadIdx.x] = mxc_sel(threadIdx.x);  // synced by the barrier below
+     uint32_t wa[RW][8], ea[RW][8];
+     if (raw) w2_mx_load<RW>(base, r0, lane, 0, wa, ea);
+     else if (mx) {
+-        w2_sq_words<RW>(base, r0, lane, 0, wa);
++        const MxMat M = mx_mat(code, base, ROWS, COLS);
++        if (cmp) w2_cmp_v<RW>(M, r0, lane, 0, wa);
++        else w2_sq_words<RW>(base, r0, lane, 0, wa);
+         const int lr = threadIdx.x >> 4, sub = threadIdx.x & 15;
+-        mxq_row_exps<COLS, 8>(mx_mat(code, base, ROWS, COLS), blockIdx.x * (8 * RW) + lr, sub * 8, se + lr * 128 + sub * 8);
++        mxq_row_exps<COLS, 8>(M, blockIdx.x * (8 * RW) + lr, sub * 8, se + lr * 128 + sub * 8);
+     }
+     const int8_t* ap = aq + (size_t)p * (X16 ? 8192 : 4096);
+     *reinterpret_cast<uint4*>(xq + threadIdx.x * 16) = *reinterpret_cast<const uint4*>(ap + threadIdx.x * 16);
+@@ -503,9 +555,16 @@
+         w2_mx_mul<RW, X16>(8, lane, xq, xr, xsc, wb, eb, acc);
+     } else if (mx) {
+         uint32_t wb[RW][8];
+-        w2_sq_words<RW>(base, r0, lane, 8, wb);
+-        w2_sq_mul<RW, X16>(0, lane, xq, xr, xsc, wa, se + warp * RW * 128, acc);
+-        w2_sq_mul<RW, X16>(8, lane, xq, xr, xsc, wb, se + warp * RW * 128, acc);
++        if (cmp) {
++            const MxMat M = mx_mat(code, base, ROWS, COLS);
++            w2_cmp_v<RW>(M, r0, lane, 8, wb);
++            w2_cmp_mul<RW, X16>(M.cmap, 0, lane, xq, xr, xsc, wa, se + warp * RW * 128, lut, acc);
++            w2_cmp_mul<RW, X16>(M.cmap, 8, lane, xq, xr, xsc, wb, se + warp * RW * 128, lut, acc);
++        } else {
++            w2_sq_words<RW>(base, r0, lane, 8, wb);
++            w2_sq_mul<RW, X16>(0, lane, xq, xr, xsc, wa, se + warp * RW * 128, acc);
++            w2_sq_mul<RW, X16>(8, lane, xq, xr, xsc, wb, se + warp * RW * 128, acc);
++        }
+     } else if (code == DC_E8P) w2_rows<DC_E8P, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
+     else w2_rows<DC_S3, RW, X16>(d, r0, lane, xq, xr, xsc, e8p, lut, acc);
+     #pragma unroll
+@@ -529,8 +588,11 @@
+     if (mode != 1) {
+         for (int p0 = 0; p0 < np; p0 += 65535) {
+             const int chunk = std::min(65535, np - p0);
+-            if (i8 >= 2) k_w2q<2, true><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
+-            else k_w2q<2, false><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
++            if (g_w2_cmp) {
++                if (i8 >= 2) k_w2q<2, true, true><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
++                else k_w2q<2, false, true><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
++            } else if (i8 >= 2) k_w2q<2, true, false><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
++            else k_w2q<2, false, false><<<dim3(768 / 16, chunk), 256, 0, st>>>(tab, ids, pl, sc.aq, sc.as, e8p, sc.y, p0);
+         }
+     }
+ }

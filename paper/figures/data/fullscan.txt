@@ -1,0 +1,32 @@
+== mistralai/NemoChonk-Flash-422B-A24B-Preview
+mtp_w1     mats 512  rows: 1-bit 83.8% 2-bit 16.2% wide 0.00%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.17%  v3 4.79%  entropy-limit 4.85%  (H(e-rowmin)=1.077 bits)
+           spread 11847 3062643 595461 65 0 0
+mtp_w2     mats 512  rows: 1-bit 74.9% 2-bit 25.1% wide 0.04%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.36%  v3 4.75%  entropy-limit 4.90%  (H(e-rowmin)=1.260 bits)
+           spread 0 588936 187593 9610 291 2
+w1         mats 18432  rows: 1-bit 80.7% 2-bit 19.3% wide 0.00%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.17%  v3 4.74%  entropy-limit 4.83%  (H(e-rowmin)=1.096 bits)
+           spread 622621 105961393 25535005 1557 0 0
+w2         mats 18432  rows: 1-bit 38.6% 2-bit 55.6% wide 5.83%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.02%  v3 3.96%  entropy-limit 4.53%  (H(e-rowmin)=1.773 bits)
+           spread 0 10923523 11123567 4613382 1225164 425916
+== deepseek-ai/DeepSeek-V4-Flash
+mtp_w1     mats 256  rows: 1-bit 80.8% 2-bit 19.2% wide 0.00%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.32%  v3 4.82%  entropy-limit 5.01%  (H(e-rowmin)=1.055 bits)
+           spread 1 423849 100232 205 1 0
+mtp_w2     mats 256  rows: 1-bit 75.8% 2-bit 23.9% wide 0.27%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.21%  v3 4.69%  entropy-limit 5.07%  (H(e-rowmin)=0.861 bits)
+           spread 59 794631 244902 6150 1990 844
+mtp_w3     mats 256  rows: 1-bit 78.4% 2-bit 21.6% wide 0.00%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.32%  v3 4.78%  entropy-limit 5.09%  (H(e-rowmin)=0.948 bits)
+           spread 3 411101 113043 138 3 0
+w1         mats 11008  rows: 1-bit 90.9% 2-bit 9.1% wide 0.00%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.32%  v3 4.97%  entropy-limit 5.04%  (H(e-rowmin)=1.026 bits)
+           spread 10 20499831 2037981 6310 219 33
+w2         mats 11008  rows: 1-bit 94.5% 2-bit 5.5% wide 0.00%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.23%  v3 4.97%  entropy-limit 4.97%  (H(e-rowmin)=0.997 bits)
+           spread 242 42627261 2434833 24268 2010 154
+w3         mats 11008  rows: 1-bit 90.4% 2-bit 9.6% wide 0.00%  v3fail 0
+           scales 5.88% of bytes; saving vs raw total: v2 4.32%  v3 4.96%  entropy-limit 5.06%  (H(e-rowmin)=0.992 bits)
+           spread 9 20370092 2167383 6561 306 33

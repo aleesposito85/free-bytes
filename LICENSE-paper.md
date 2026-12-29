@@ -1,0 +1,11 @@
+# Licence for the paper (`paper/`)
+
+The paper text, figures and their data in `paper/` are © 2026 Alessandro Esposito and are licensed under the
+**Creative Commons Attribution 4.0 International License (CC BY 4.0)**.
+
+You are free to share and adapt this material for any purpose, including commercially, as long as you give
+appropriate credit, provide a link to the licence, and indicate if changes were made.
+
+Full legal code: https://creativecommons.org/licenses/by/4.0/legalcode
+
+The code in `code/` is licensed separately under the MIT License (see `LICENSE`).

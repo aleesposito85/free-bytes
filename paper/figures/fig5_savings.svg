@@ -1,0 +1,88 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="380" viewBox="0 0 820 380">
+<rect width="100%" height="100%" fill="#ffffff"/>
+<text x="20.00" y="22.00" font-family="Helvetica, Arial, sans-serif" font-size="13" fill="#191919" text-anchor="start" font-weight="bold">Lossless saving on expert bytes (full-model scans)</text>
+<text x="20.00" y="44.00" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="start" font-weight="normal">(a) Scale layouts only</text>
+<line x1="60.00" y1="280.00" x2="470.00" y2="280.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="54.00" y="284.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">0%</text>
+<line x1="60.00" y1="243.33" x2="470.00" y2="243.33" stroke="#e3e3e3" stroke-width="1"/>
+<text x="54.00" y="247.33" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">1%</text>
+<line x1="60.00" y1="206.67" x2="470.00" y2="206.67" stroke="#e3e3e3" stroke-width="1"/>
+<text x="54.00" y="210.67" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">2%</text>
+<line x1="60.00" y1="170.00" x2="470.00" y2="170.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="54.00" y="174.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">3%</text>
+<line x1="60.00" y1="133.33" x2="470.00" y2="133.33" stroke="#e3e3e3" stroke-width="1"/>
+<text x="54.00" y="137.33" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">4%</text>
+<line x1="60.00" y1="96.67" x2="470.00" y2="96.67" stroke="#e3e3e3" stroke-width="1"/>
+<text x="54.00" y="100.67" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">5%</text>
+<line x1="60.00" y1="60.00" x2="470.00" y2="60.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="54.00" y="64.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">6%</text>
+<rect x="73.00" y="144.33" width="37.25" height="135.67" rx="2" fill="#257de0"/>
+<text x="91.62" y="157.33" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">3.7</text>
+<rect x="112.25" y="127.83" width="37.25" height="152.17" rx="2" fill="#f47230"/>
+<text x="130.88" y="140.83" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">4.2</text>
+<text x="111.25" y="294.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">NemoChonk-Nano</text>
+<text x="111.25" y="305.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">95B (CHiPS)</text>
+<rect x="175.50" y="129.67" width="37.25" height="150.33" rx="2" fill="#257de0"/>
+<text x="194.12" y="142.67" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">4.1</text>
+<rect x="214.75" y="120.50" width="37.25" height="159.50" rx="2" fill="#f47230"/>
+<text x="233.38" y="133.50" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">4.3</text>
+<line x1="172.50" y1="108.40" x2="255.00" y2="108.40" stroke="#191919" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="213.75" y="294.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">NemoChonk-Flash</text>
+<text x="213.75" y="305.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">422B</text>
+<rect x="278.00" y="125.27" width="37.25" height="154.73" rx="2" fill="#257de0"/>
+<text x="296.62" y="138.27" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">4.2</text>
+<rect x="317.25" y="130.03" width="37.25" height="149.97" rx="2" fill="#f47230"/>
+<text x="335.88" y="143.03" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">4.1</text>
+<line x1="275.00" y1="99.60" x2="357.50" y2="99.60" stroke="#191919" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="316.25" y="294.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">gpt-oss</text>
+<text x="316.25" y="305.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">120B</text>
+<rect x="380.50" y="122.70" width="37.25" height="157.30" rx="2" fill="#257de0"/>
+<text x="399.12" y="135.70" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">4.3</text>
+<rect x="419.75" y="97.77" width="37.25" height="182.23" rx="2" fill="#f47230"/>
+<text x="438.38" y="110.77" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#ffffff" text-anchor="middle" font-weight="normal">5.0</text>
+<line x1="377.50" y1="95.93" x2="460.00" y2="95.93" stroke="#191919" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="418.75" y="294.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">DeepSeek-V4</text>
+<text x="418.75" y="305.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">Flash</text>
+<rect x="60.00" y="324.00" width="12.00" height="12.00" rx="2" fill="#257de0"/>
+<text x="78.00" y="334.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">v2</text>
+<rect x="110.00" y="324.00" width="12.00" height="12.00" rx="2" fill="#f47230"/>
+<text x="128.00" y="334.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">v3</text>
+<line x1="170.00" y1="330.00" x2="196.00" y2="330.00" stroke="#191919" stroke-width="1.5" stroke-dasharray="4 3"/>
+<text x="202.00" y="334.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">scale entropy limit</text>
+<text x="500.00" y="44.00" font-family="Helvetica, Arial, sans-serif" font-size="11" fill="#666666" text-anchor="start" font-weight="normal">(b) Adding dead-neuron removal</text>
+<line x1="540.00" y1="280.00" x2="800.00" y2="280.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="534.00" y="284.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">0%</text>
+<line x1="540.00" y1="240.00" x2="800.00" y2="240.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="534.00" y="244.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">4%</text>
+<line x1="540.00" y1="200.00" x2="800.00" y2="200.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="534.00" y="204.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">8%</text>
+<line x1="540.00" y1="160.00" x2="800.00" y2="160.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="534.00" y="164.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">12%</text>
+<line x1="540.00" y1="120.00" x2="800.00" y2="120.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="534.00" y="124.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">16%</text>
+<line x1="540.00" y1="80.00" x2="800.00" y2="80.00" stroke="#e3e3e3" stroke-width="1"/>
+<text x="534.00" y="84.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="end" font-weight="normal">20%</text>
+<rect x="551.00" y="233.70" width="34.67" height="46.30" rx="2" fill="#f47230"/>
+<text x="568.33" y="229.70" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">4.6</text>
+<rect x="587.67" y="223.50" width="34.67" height="56.50" rx="2" fill="#00b894"/>
+<text x="605.00" y="219.50" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">5.7</text>
+<rect x="624.83" y="213.60" width="33.67" height="66.40" rx="2" fill="#ffffff" stroke="#00b894" stroke-width="1.5"/>
+<text x="641.67" y="209.60" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">6.6</text>
+<text x="605.00" y="294.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">NemoChonk-Nano 95B</text>
+<text x="605.00" y="305.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">(UltraMax, measured)</text>
+<rect x="681.00" y="235.80" width="34.67" height="44.20" rx="2" fill="#f47230"/>
+<text x="698.33" y="231.80" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">4.4</text>
+<rect x="717.67" y="156.50" width="34.67" height="123.50" rx="2" fill="#00b894"/>
+<text x="735.00" y="152.50" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">12.3</text>
+<rect x="754.83" y="78.20" width="33.67" height="201.80" rx="2" fill="#ffffff" stroke="#00b894" stroke-width="1.5"/>
+<text x="771.67" y="74.20" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">20.2</text>
+<text x="735.00" y="294.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">NemoChonk-Flash 422B</text>
+<text x="735.00" y="305.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#191919" text-anchor="middle" font-weight="normal">(from scans)</text>
+<rect x="500.00" y="324.00" width="12.00" height="12.00" rx="2" fill="#f47230"/>
+<text x="518.00" y="334.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">scales</text>
+<rect x="570.00" y="324.00" width="12.00" height="12.00" rx="2" fill="#00b894"/>
+<text x="588.00" y="334.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">+ w1 dead rows</text>
+<rect x="680.00" y="324.00" width="12.00" height="12.00" rx="2" fill="#ffffff" stroke="#00b894" stroke-width="1.5"/>
+<text x="698.00" y="334.00" font-family="Helvetica, Arial, sans-serif" font-size="10" fill="#191919" text-anchor="start" font-weight="normal">+ w2 dead columns</text>
+<text x="698.00" y="348.00" font-family="Helvetica, Arial, sans-serif" font-size="9" fill="#666666" text-anchor="start" font-weight="normal">(built: costs speed, see text)</text>
+</svg>

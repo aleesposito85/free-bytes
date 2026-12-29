@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use this work, please cite the paper."
+title: "Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead Neurons in Quantized LLM Checkpoints"
+authors:
+  - family-names: "Esposito"
+    given-names: "Alessandro"
+version: "1.0"
+date-released: "2026-12-29"
+license: MIT
+repository-code: "https://github.com/aleesposito85/free-bytes"
+preferred-citation:
+  type: article
+  title: "Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead Neurons in Quantized LLM Checkpoints"
+  authors:
+    - family-names: "Esposito"
+      given-names: "Alessandro"
+  year: 2026

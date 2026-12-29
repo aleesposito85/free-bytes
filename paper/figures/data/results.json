@@ -1,0 +1,60 @@
+{
+ "note": "full-model scans (NemoChonk-Flash all 36 MoE layers + MTP; DeepSeek all 43 + MTP; gpt-oss all 36); dead-neuron rate for Flash from 16 experts per layer",
+ "models": [
+  {
+   "name": "NemoChonk-Nano\n95B (CHiPS)",
+   "v2": 3.7,
+   "v3": 4.15,
+   "best": null,
+   "limit": null,
+   "dead": 4.96,
+   "both": 5.98
+  },
+  {
+   "name": "NemoChonk-Flash\n422B",
+   "v2": 4.1,
+   "v3": 4.35,
+   "best": null,
+   "limit": 4.68,
+   "dead": 12.35,
+   "both": 20.18
+  },
+  {
+   "name": "gpt-oss\n120B",
+   "v2": 4.22,
+   "v3": 4.09,
+   "best": 4.22,
+   "limit": 4.92,
+   "dead": null,
+   "both": null
+  },
+  {
+   "name": "DeepSeek-V4\nFlash",
+   "v2": 4.29,
+   "v3": 4.97,
+   "best": 4.97,
+   "limit": 5.02,
+   "dead": null,
+   "both": null
+  }
+ ],
+ "flash_dead_mean": 0.16651,
+ "flash_w1only": 0.123458713,
+ "flash_both": 0.201801668,
+ "dead_models": [
+  {
+   "name": "NemoChonk-Nano 95B\n(UltraMax, measured)",
+   "scales": 4.63,
+   "dead": 5.65,
+   "both": 6.64,
+   "both_kind": "built"
+  },
+  {
+   "name": "NemoChonk-Flash 422B\n(from scans)",
+   "scales": 4.42,
+   "dead": 12.35,
+   "both": 20.18,
+   "both_kind": "projected"
+  }
+ ]
+}

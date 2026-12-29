@@ -1,0 +1,57 @@
+[ncx] routing prior: Section 2 strp_prior_f32
+device Tesla PG500-216 sm_70, slot 3, 512 experts
+mode  9: 1711.3 MB (+0.00% vs raw)  codes: 9:1024
+  decode T=1 np= 10: w1+w2   62.53 us (w1  27.19, w2  25.02)  535 GB/s  ref
+  decode T=2 np= 20: w1+w2   88.24 us (w1  47.56, w2  45.88)  758 GB/s  ref
+  decode T=4 np= 40: w1+w2  178.13 us (w1  91.56, w2  90.31)  751 GB/s  ref
+  decode T=8 np= 80: w1+w2  351.55 us (w1 177.36, w2 179.03)  761 GB/s  ref
+  prefill T= 256 np= 2560:   8967.9 us  ref
+  prefill-v1 T= 256     :  16004.0 us  ref
+  prefill T=1024 np=10240:  10930.9 us  ref
+  prefill-v1 T=1024     :  18182.1 us  ref
+  prefill T=4096 np=40960:  26690.3 us  ref
+  prefill-v1 T=4096     :  56264.6 us  ref
+mode 10: 1640.8 MB (-4.12% vs raw)  codes: 10:1024
+  decode T=1 np= 10: w1+w2   57.73 us (w1  31.27, w2  26.57)  555 GB/s  IDENTICAL
+  decode T=2 np= 20: w1+w2   96.82 us (w1  53.10, w2  48.59)  662 GB/s  IDENTICAL
+  decode T=4 np= 40: w1+w2  187.54 us (w1 101.41, w2  90.04)  683 GB/s  IDENTICAL
+  decode T=8 np= 80: w1+w2  366.70 us (w1 193.95, w2 174.90)  699 GB/s  IDENTICAL
+  prefill T= 256 np= 2560:   8616.7 us  IDENTICAL
+  prefill-v1 T= 256     :  15886.0 us  IDENTICAL
+  prefill T=1024 np=10240:  10462.0 us  IDENTICAL
+  prefill-v1 T=1024     :  18135.1 us  IDENTICAL
+  prefill T=4096 np=40960:  25816.6 us  IDENTICAL
+  prefill-v1 T=4096     :  55972.8 us  IDENTICAL
+mode 12: 1560.1 MB (-8.83% vs raw)  codes: 10:512 12:512
+  decode T=1 np= 10: w1+w2   60.11 us (w1  33.54, w2  26.76)  507 GB/s  IDENTICAL
+  decode T=2 np= 20: w1+w2   99.58 us (w1  56.51, w2  47.37)  594 GB/s  IDENTICAL
+  decode T=4 np= 40: w1+w2  192.58 us (w1 107.65, w2  88.60)  636 GB/s  IDENTICAL
+  decode T=8 np= 80: w1+w2  379.75 us (w1 205.39, w2 171.28)  642 GB/s  IDENTICAL
+  prefill T= 256 np= 2560:   8224.5 us  IDENTICAL
+  prefill-v1 T= 256     :  16094.7 us  IDENTICAL
+  prefill T=1024 np=10240:  10191.6 us  IDENTICAL
+  prefill-v1 T=1024     :  18244.5 us  IDENTICAL
+  prefill T=4096 np=40960:  25524.8 us  IDENTICAL
+  prefill-v1 T=4096     :  56399.3 us  IDENTICAL
+mode 13: 1634.3 MB (-4.50% vs raw)  codes: 13:1024
+  decode T=1 np= 10: w1+w2   59.60 us (w1  31.95, w2  27.74)  536 GB/s  IDENTICAL
+  decode T=2 np= 20: w1+w2   98.72 us (w1  54.33, w2  49.43)  647 GB/s  IDENTICAL
+  decode T=4 np= 40: w1+w2  191.51 us (w1 102.77, w2  92.74)  667 GB/s  IDENTICAL
+  decode T=8 np= 80: w1+w2  375.98 us (w1 197.59, w2 180.07)  679 GB/s  IDENTICAL
+  prefill T= 256 np= 2560:   8595.9 us  IDENTICAL
+  prefill-v1 T= 256     :  15946.7 us  IDENTICAL
+  prefill T=1024 np=10240:  10514.9 us  IDENTICAL
+  prefill-v1 T=1024     :  18128.6 us  IDENTICAL
+  prefill T=4096 np=40960:  26017.4 us  IDENTICAL
+  prefill-v1 T=4096     :  56031.5 us  IDENTICAL
+mode 14: 1554.2 MB (-9.18% vs raw)  codes: 13:512 14:512
+  decode T=1 np= 10: w1+w2   62.16 us (w1  34.62, w2  27.61)  488 GB/s  IDENTICAL
+  decode T=2 np= 20: w1+w2  101.38 us (w1  56.76, w2  48.75)  582 GB/s  IDENTICAL
+  decode T=4 np= 40: w1+w2  197.34 us (w1 109.15, w2  90.60)  618 GB/s  IDENTICAL
+  decode T=8 np= 80: w1+w2  386.90 us (w1 209.21, w2 176.19)  628 GB/s  IDENTICAL
+  prefill T= 256 np= 2560:   8233.4 us  IDENTICAL
+  prefill-v1 T= 256     :  16158.8 us  IDENTICAL
+  prefill T=1024 np=10240:  10258.4 us  IDENTICAL
+  prefill-v1 T=1024     :  18254.0 us  IDENTICAL
+  prefill T=4096 np=40960:  25614.7 us  IDENTICAL
+  prefill-v1 T=4096     :  56397.1 us  IDENTICAL
