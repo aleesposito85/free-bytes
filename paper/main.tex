@@ -4,7 +4,7 @@
 \usepackage{lmodern,booktabs,tabularx,enumitem,hyperref,graphicx}
 \setlist{nosep}
 \begin{document}
-\title{Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead Neurons in Quantized LLM Checkpoints}\author{Alessandro Esposito\\Independent researcher}\date{}\maketitle
+\title{Free Bytes: Lossless, Zero-Overhead Compression of Block Scales and Dead Neurons in Quantized LLM Checkpoints}\author{Alessandro Esposito\\Independent researcher\\\texttt{ale.esposito85@gmail.com}}\date{}\maketitle
 
 \begin{abstract}
 Low-bit block-quantized formats such as MXFP4 have become the default distribution format for large mixture-of-experts (MoE) language models. Each block of 32 4-bit weights carries an 8-bit power-of-two scale, so scales are 5.9\% of the expert bytes. We show that these scales are highly regular along a weight row: in four independent model families, 35--95\% of rows use only two distinct exponent values. Unlike prior lossless schemes, which entropy-code weights or scales with variable-length codes and pay a decode cost, we propose two fixed-width, random-access scale layouts (v2: per-row base plus 2-bit codes; v3: adds 1-bit rows and side tables) that reach 85--100\% of the measured entropy limit and shrink expert weights by 4.1--5.0\% with bit-identical outputs. We further show that relu$^2$-activated MoE models contain dead neurons --- all-zero columns of the down projection --- concentrated in early MoE layers: 2.2\% of neurons in NemoChonk-Nano and 16.7\% in NemoChonk-Flash-422B, where the first 12 MoE layers average 48\%. Dropping them exactly raises the lossless saving on NemoChonk-Flash to 12.3\% (projected from full scans), and to about 20\% if the down projection's dead columns are also removed; we built that column compaction and show it is exact but, with aligned-word kernels, slower than the bytes it saves. On an NVIDIA V100, a decode-once shared-memory prologue makes the compressed formats free at inference: decode throughput matches the uncompressed baseline within noise and prefill is up to 8\% faster, while a naive per-load decoder costs 12--17\%. A scan of GGUF formats shows the same effect for QAT-derived Q4\_K ($\approx$4.8\%) but little gain for aggressive 2-bit codebook quantizers (1--2\%).
@@ -205,6 +205,10 @@ Entropy estimates, not implemented formats. Q4\_K converted from QAT/NVFP4 weigh
 \section{Conclusion}
 
 Block-quantized LLM checkpoints are not as dense as their bit widths suggest. The UE8M0 scales of MX formats carry about one bit of information per block relative to their row, and relu$^2$ MoE models carry a small number of neurons that are provably inert. Both can be removed losslessly with simple fixed-width layouts that keep random access. The engineering lesson is that such formats are only free if decoding is moved out of the inner loop: decoding each block's exponents once into shared memory restores the baseline register budget and makes the compressed formats as fast as the uncompressed one in decode and faster in prefill, whereas the obvious per-load decoder loses up to 17\% of decode throughput. The scale saving, 4--5\% of expert bytes across four model families, is modest but costs nothing in quality or speed, and it composes with any lossy quantizer that emits MX-style scales. Dead neurons are model-specific but can be large: in NemoChonk-Flash-422B they make up 16.7\% of all expert neurons, and removing them exactly would bring the lossless saving to 12.3\%, and to about 20\% with column compaction of the down projection, which we built but which needs compact-native kernels to pay off. Aggressive 2-bit codebook quantizers already use their scale bits densely and gain little.
+
+\section*{Acknowledgments}
+
+The author thanks Katie and Erin for their support and encouragement.
 
 \section{Artifacts}
 
