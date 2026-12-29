@@ -14,7 +14,7 @@ Cross-lists (optional):
 cs.DC (Distributed, Parallel, and Cluster Computing), cs.AR (Hardware Architecture)
 
 Comments:
-16 pages, 7 figures. Code and data: https://github.com/aleesposito85/free-bytes (MIT); paper under CC BY 4.0.
+15 pages, 7 figures. Code and data: https://github.com/aleesposito85/free-bytes (MIT); paper under CC BY 4.0.
 
 License:
 CC BY 4.0 (Creative Commons Attribution 4.0 International)
